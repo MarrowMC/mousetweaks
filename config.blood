@@ -1,0 +1,595 @@
+namespace mousetweaks
+
+// Configuration model, enums, upstream `MouseTweaks.cfg` properties codec,
+// and `marrow.Save` (`config/mousetweaks.bcfg`) persistence.
+
+/// Canonical mod identifier and Minecraft resource namespace.
+pub const MOD_ID: str = "mousetweaks"
+
+/// Upstream config key enabling the RMB multi-pass drag tweak.
+pub const CFG_RMB_TWEAK: str = "RMBTweak"
+/// Upstream config key enabling the LMB drag tweak while carrying an item.
+pub const CFG_LMB_TWEAK_WITH_ITEM: str = "LMBTweakWithItem"
+/// Upstream config key enabling the Shift+LMB drag tweak with an empty cursor.
+pub const CFG_LMB_TWEAK_WITHOUT_ITEM: str = "LMBTweakWithoutItem"
+/// Upstream config key enabling the scroll-wheel push/pull tweak.
+pub const CFG_WHEEL_TWEAK: str = "WheelTweak"
+/// Upstream config key selecting `WheelSearchOrder` (`0` first-to-last, `1` last-to-first).
+pub const CFG_WHEEL_SEARCH_ORDER: str = "WheelSearchOrder"
+/// Upstream config key selecting `WheelScrollDirection` (`0..=3`).
+pub const CFG_WHEEL_SCROLL_DIRECTION: str = "WheelScrollDirection"
+/// Upstream config key selecting `ScrollItemScaling` (`0` proportional, `1` always one).
+pub const CFG_SCROLL_ITEM_SCALING: str = "ScrollItemScaling"
+/// Upstream config key enabling verbose debug logging.
+pub const CFG_DEBUG: str = "Debug"
+
+/// Maximum byte length accepted by `config_parse_properties` before stopping.
+pub const CONFIG_MAX_PROPERTIES_BYTES: u64 = 65_536u64
+
+/// Sentinel string used to detect whether a `Save.cfg_get` key is absent.
+priv const CFG_ABSENT: str = "__mousetweaks_absent__"
+
+/// Mouse button handled by Mouse Tweaks (GLFW/container click order).
+@derive(Copy, Eq)
+pub enum MouseButton {
+    /// Primary (left) mouse button (`0`).
+    Left
+    /// Secondary (right) mouse button (`1`).
+    Right
+}
+
+/// Returns the Minecraft container click button ordinal (`0` left, `1` right).
+@budget(max_heap_allocs: 0)
+pub fn mouse_button_value(button: MouseButton) -> i32 {
+    match button {
+        .Left => 0i32,
+        .Right => 1i32,
+    }
+}
+
+/// Maps a GLFW-order event button (`0` left, `1` right) to `MouseButton`, or `.None` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn mouse_button_from_event(event_button: i32) -> Option<MouseButton> {
+    if event_button == 0i32 {
+        .Some(.Left)
+    } else if event_button == 1i32 {
+        .Some(.Right)
+    } else {
+        .None
+    }
+}
+
+/// Slot scan order used when pulling items with the wheel tweak.
+@derive(Copy, Eq)
+pub enum WheelSearchOrder {
+    /// Scan from index `0` up to `slot_count - 1` (ID `0`).
+    FirstToLast
+    /// Scan from index `slot_count - 1` down to `0` (ID `1`, upstream default).
+    LastToFirst
+}
+
+/// Returns the upstream integer ID for `order` (`0` or `1`).
+@budget(max_heap_allocs: 0)
+pub fn wheel_search_order_id(order: WheelSearchOrder) -> u32 {
+    match order {
+        .FirstToLast => 0u32,
+        .LastToFirst => 1u32,
+    }
+}
+
+/// Decodes an upstream `WheelSearchOrder` ID (`0` -> `FirstToLast`, any other value -> `LastToFirst`).
+@budget(max_heap_allocs: 0)
+pub fn wheel_search_order_from_id(id: i32) -> WheelSearchOrder {
+    if id == 0i32 {
+        .FirstToLast
+    } else {
+        .LastToFirst
+    }
+}
+
+/// Returns the next `WheelSearchOrder` in UI cycle order.
+@budget(max_heap_allocs: 0)
+pub fn wheel_search_order_next(order: WheelSearchOrder) -> WheelSearchOrder {
+    match order {
+        .FirstToLast => .LastToFirst,
+        .LastToFirst => .FirstToLast,
+    }
+}
+
+/// Mapping from scroll wheel sign to push versus pull direction.
+@derive(Copy, Eq)
+pub enum WheelScrollDirection {
+    /// Scroll down to push, scroll up to pull (ID `0`, upstream default).
+    Normal
+    /// Scroll up to push, scroll down to pull (ID `1`).
+    Inverted
+    /// Scroll toward the other inventory to push, away to pull (ID `2`).
+    InventoryPositionAware
+    /// Inverted form of `InventoryPositionAware` (ID `3`).
+    InventoryPositionAwareInverted
+}
+
+/// Returns the upstream integer ID for `dir` (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn wheel_scroll_direction_id(dir: WheelScrollDirection) -> u32 {
+    match dir {
+        .Normal => 0u32,
+        .Inverted => 1u32,
+        .InventoryPositionAware => 2u32,
+        .InventoryPositionAwareInverted => 3u32,
+    }
+}
+
+/// Decodes an upstream `WheelScrollDirection` ID, matching upstream `fromId` fallback to `3`.
+@budget(max_heap_allocs: 0)
+pub fn wheel_scroll_direction_from_id(id: i32) -> WheelScrollDirection {
+    if id == 0i32 {
+        .Normal
+    } else if id == 1i32 {
+        .Inverted
+    } else if id == 2i32 {
+        .InventoryPositionAware
+    } else {
+        .InventoryPositionAwareInverted
+    }
+}
+
+/// Returns `true` when `dir` flips the computed push/pull direction.
+@budget(max_heap_allocs: 0)
+pub fn wheel_scroll_direction_is_inverted(dir: WheelScrollDirection) -> bool {
+    match dir {
+        .Inverted => true,
+        .InventoryPositionAwareInverted => true,
+        .Normal => false,
+        .InventoryPositionAware => false,
+    }
+}
+
+/// Returns `true` when `dir` checks whether the other inventory sits above the hovered slot.
+@budget(max_heap_allocs: 0)
+pub fn wheel_scroll_direction_is_position_aware(dir: WheelScrollDirection) -> bool {
+    match dir {
+        .InventoryPositionAware => true,
+        .InventoryPositionAwareInverted => true,
+        .Normal => false,
+        .Inverted => false,
+    }
+}
+
+/// Returns the next `WheelScrollDirection` in UI cycle order.
+@budget(max_heap_allocs: 0)
+pub fn wheel_scroll_direction_next(dir: WheelScrollDirection) -> WheelScrollDirection {
+    match dir {
+        .Normal => .Inverted,
+        .Inverted => .InventoryPositionAware,
+        .InventoryPositionAware => .InventoryPositionAwareInverted,
+        .InventoryPositionAwareInverted => .Normal,
+    }
+}
+
+/// Scaling applied to each raw vertical scroll wheel delta before accumulation.
+@derive(Copy, Eq)
+pub enum ScrollItemScaling {
+    /// Keep the full scroll delta so multiple notches move multiple items (ID `0`, default).
+    Proportional
+    /// Collapse any non-zero scroll delta to `-1.0` or `+1.0` (ID `1`, macOS compatibility).
+    AlwaysOne
+}
+
+/// Returns the upstream integer ID for `scaling` (`0` or `1`).
+@budget(max_heap_allocs: 0)
+pub fn scroll_item_scaling_id(scaling: ScrollItemScaling) -> u32 {
+    match scaling {
+        .Proportional => 0u32,
+        .AlwaysOne => 1u32,
+    }
+}
+
+/// Decodes an upstream `ScrollItemScaling` ID (`0` -> `Proportional`, any other value -> `AlwaysOne`).
+@budget(max_heap_allocs: 0)
+pub fn scroll_item_scaling_from_id(id: i32) -> ScrollItemScaling {
+    if id == 0i32 {
+        .Proportional
+    } else {
+        .AlwaysOne
+    }
+}
+
+/// Returns the next `ScrollItemScaling` in UI cycle order.
+@budget(max_heap_allocs: 0)
+pub fn scroll_item_scaling_next(scaling: ScrollItemScaling) -> ScrollItemScaling {
+    match scaling {
+        .Proportional => .AlwaysOne,
+        .AlwaysOne => .Proportional,
+    }
+}
+
+/// Returns `-1.0`, `0.0`, or `1.0` for finite `v`, and `0.0` for `NaN` or infinities.
+@budget(max_heap_allocs: 0)
+pub fn f64_signum_finite(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v == 0.0f64 {
+        0.0f64
+    } else if v > 0.0f64 {
+        1.0f64
+    } else {
+        -1.0f64
+    }
+}
+
+/// Scales a vertical scroll delta according to `scaling`, returning `0.0` for non-finite input.
+@budget(max_heap_allocs: 0)
+pub fn scroll_item_scaling_apply(scaling: ScrollItemScaling, scroll_delta: f64) -> f64 {
+    if !std.f64.is_finite(scroll_delta) || scroll_delta == 0.0f64 {
+        return 0.0f64
+    }
+    match scaling {
+        .Proportional => scroll_delta,
+        .AlwaysOne => f64_signum_finite(scroll_delta),
+    }
+}
+
+/// Complete client-side Mouse Tweaks configuration matching all 8 upstream options.
+@derive(Copy, Eq)
+pub struct Config {
+    /// Enables multi-pass RMB drag placement (default `true`).
+    pub rmb_tweak: bool
+    /// Enables LMB and Shift+LMB drag tweaks while carrying an item (default `true`).
+    pub lmb_tweak_with_item: bool
+    /// Enables Shift+LMB drag quick-move with an empty cursor (default `true`).
+    pub lmb_tweak_without_item: bool
+    /// Enables scroll-wheel push and pull over container slots (default `true`).
+    pub wheel_tweak: bool
+    /// Slot scan order when pulling items (default `LastToFirst`).
+    pub wheel_search_order: WheelSearchOrder
+    /// Scroll wheel push/pull direction mode (default `Normal`).
+    pub wheel_scroll_direction: WheelScrollDirection
+    /// Scroll delta scaling mode (default `Proportional`).
+    pub scroll_item_scaling: ScrollItemScaling
+    /// Enables verbose debug logging (default `false`).
+    pub debug: bool
+}
+
+/// Returns the default `Config` matching upstream Mouse Tweaks `2.32`.
+@budget(max_heap_allocs: 0)
+pub fn config_default() -> Config {
+    Config {
+        rmb_tweak: true
+        lmb_tweak_with_item: true
+        lmb_tweak_without_item: true
+        wheel_tweak: true
+        wheel_search_order: .LastToFirst
+        wheel_scroll_direction: .Normal
+        scroll_item_scaling: .Proportional
+        debug: false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trim_bounds(raw: [u8], from: u64, to: u64) -> (u64, u64) {
+    let lo: u64 = from
+    let hi: u64 = to
+    while lo < hi && is_ascii_ws(raw[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(raw[hi - 1u64]) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slice_eq_str(raw: [u8], from: u64, to: u64, target: str) -> bool {
+    let tb: [u8] = target
+    if to < from || (to - from) != tb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tb.len() {
+        if raw[from + i] != tb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slice_eq_ascii_ci(raw: [u8], from: u64, to: u64, lower_target: str) -> bool {
+    let tb: [u8] = lower_target
+    if to < from || (to - from) != tb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tb.len() {
+        if ascii_lower(raw[from + i]) != tb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_i32_slice_or(raw: [u8], from: u64, to: u64, fallback: i32) -> i32 {
+    let (lo, hi): (u64, u64) = trim_bounds(raw, from, to)
+    if lo >= hi {
+        return fallback
+    }
+    let i: u64 = lo
+    let neg: bool = false
+    if raw[i] == '-' {
+        neg = true
+        i += 1u64
+    } else if raw[i] == '+' {
+        i += 1u64
+    }
+    if i >= hi {
+        return fallback
+    }
+    let limit: u64 = if neg { 2_147_483_648u64 } else { 2_147_483_647u64 }
+    let acc: u64 = 0u64
+    while i < hi {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' {
+            return fallback
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (limit - d) / 10u64 {
+            return fallback
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if acc == 2_147_483_648u64 {
+            -2_147_483_648i32
+        } else {
+            0i32 - acc.to_i32()
+        }
+    } else {
+        acc.to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_bool_slice_or(raw: [u8], from: u64, to: u64, fallback: bool) -> bool {
+    let (lo, hi): (u64, u64) = trim_bounds(raw, from, to)
+    if lo >= hi {
+        return fallback
+    }
+    if slice_eq_ascii_ci(raw, lo, hi, "true") || slice_eq_ascii_ci(raw, lo, hi, "on") {
+        return true
+    }
+    if slice_eq_ascii_ci(raw, lo, hi, "false") || slice_eq_ascii_ci(raw, lo, hi, "off") {
+        return false
+    }
+    let fb_i: i32 = if fallback { 1i32 } else { 0i32 }
+    parse_i32_slice_or(raw, lo, hi, fb_i) != 0i32
+}
+
+/// Parses a signed 32-bit decimal integer after trimming ASCII whitespace, returning `fallback` on error or overflow.
+@budget(max_heap_allocs: 0)
+pub fn config_parse_int_or_default(s: str, fallback: i32) -> i32 {
+    let raw: [u8] = s
+    parse_i32_slice_or(raw, 0u64, raw.len(), fallback)
+}
+
+/// Parses an upstream integer boolean (`0` false, non-zero true) or `true`/`false`/`on`/`off`, returning `fallback` on error.
+@budget(max_heap_allocs: 0)
+pub fn config_parse_bool_or_default(s: str, fallback: bool) -> bool {
+    let raw: [u8] = s
+    parse_bool_slice_or(raw, 0u64, raw.len(), fallback)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_kv_slice(mut cfg: Config, raw: [u8], k_lo: u64, k_hi: u64, v_lo: u64, v_hi: u64) {
+    if slice_eq_str(raw, k_lo, k_hi, CFG_RMB_TWEAK) {
+        cfg.rmb_tweak = parse_bool_slice_or(raw, v_lo, v_hi, true)
+    } else if slice_eq_str(raw, k_lo, k_hi, CFG_LMB_TWEAK_WITH_ITEM) {
+        cfg.lmb_tweak_with_item = parse_bool_slice_or(raw, v_lo, v_hi, true)
+    } else if slice_eq_str(raw, k_lo, k_hi, CFG_LMB_TWEAK_WITHOUT_ITEM) {
+        cfg.lmb_tweak_without_item = parse_bool_slice_or(raw, v_lo, v_hi, true)
+    } else if slice_eq_str(raw, k_lo, k_hi, CFG_WHEEL_TWEAK) {
+        cfg.wheel_tweak = parse_bool_slice_or(raw, v_lo, v_hi, true)
+    } else if slice_eq_str(raw, k_lo, k_hi, CFG_WHEEL_SEARCH_ORDER) {
+        cfg.wheel_search_order = wheel_search_order_from_id(parse_i32_slice_or(raw, v_lo, v_hi, 1i32))
+    } else if slice_eq_str(raw, k_lo, k_hi, CFG_WHEEL_SCROLL_DIRECTION) {
+        cfg.wheel_scroll_direction = wheel_scroll_direction_from_id(parse_i32_slice_or(raw, v_lo, v_hi, 0i32))
+    } else if slice_eq_str(raw, k_lo, k_hi, CFG_SCROLL_ITEM_SCALING) {
+        cfg.scroll_item_scaling = scroll_item_scaling_from_id(parse_i32_slice_or(raw, v_lo, v_hi, 0i32))
+    } else if slice_eq_str(raw, k_lo, k_hi, CFG_DEBUG) {
+        cfg.debug = parse_bool_slice_or(raw, v_lo, v_hi, false)
+    }
+}
+
+/// Parses an upstream `MouseTweaks.cfg` `key=value` properties document with zero heap allocations.
+///
+/// Missing, unknown, commented (`#` or `!`), or malformed entries fall back to `config_default()`.
+/// Inputs longer than `CONFIG_MAX_PROPERTIES_BYTES` fail closed to `config_default()`.
+@budget(max_heap_allocs: 0)
+pub fn config_parse_properties(text: str) -> Config {
+    let raw: [u8] = text
+    let cfg: Config = config_default()
+    let n: u64 = raw.len()
+    if n > CONFIG_MAX_PROPERTIES_BYTES {
+        return cfg
+    }
+    let pos: u64 = 0u64
+    // Strip optional UTF-8 BOM.
+    if n >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        pos = 3u64
+    }
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && raw[pos] != '\n' && raw[pos] != '\r' {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        while pos < n && (raw[pos] == '\n' || raw[pos] == '\r') {
+            pos += 1u64
+        }
+        let (lo, hi): (u64, u64) = trim_bounds(raw, line_start, line_end)
+        if lo >= hi || raw[lo] == '#' || raw[lo] == '!' {
+            continue
+        }
+        let sep: u64 = lo
+        let found_sep: bool = false
+        while sep < hi {
+            let c: u8 = raw[sep]
+            if c == '=' || c == ':' {
+                found_sep = true
+                break
+            }
+            sep += 1u64
+        }
+        if !found_sep {
+            continue
+        }
+        let (k_lo, k_hi): (u64, u64) = trim_bounds(raw, lo, sep)
+        let (v_lo, v_hi): (u64, u64) = trim_bounds(raw, sep + 1u64, hi)
+        if k_lo < k_hi {
+            apply_kv_slice(mut cfg, raw, k_lo, k_hi, v_lo, v_hi)
+        }
+    }
+    cfg
+}
+
+priv fn push_prop_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    out.push_str(key)
+    out.push_byte('=')
+    out.push_byte(if val { '1' } else { '0' })
+    out.push_byte('\n')
+}
+
+priv fn push_prop_u32(mut out: std.bytes.Bytes, key: str, val: u32) {
+    out.push_str(key)
+    out.push_byte('=')
+    out.push_u64(val.to_u64())
+    out.push_byte('\n')
+}
+
+/// Formats `cfg` in the exact upstream `MouseTweaks.cfg` `key=value\n` layout.
+pub fn config_format_properties(cfg: Config) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    push_prop_bool(mut out, CFG_RMB_TWEAK, cfg.rmb_tweak)
+    push_prop_bool(mut out, CFG_LMB_TWEAK_WITH_ITEM, cfg.lmb_tweak_with_item)
+    push_prop_bool(mut out, CFG_LMB_TWEAK_WITHOUT_ITEM, cfg.lmb_tweak_without_item)
+    push_prop_bool(mut out, CFG_WHEEL_TWEAK, cfg.wheel_tweak)
+    push_prop_u32(mut out, CFG_WHEEL_SEARCH_ORDER, wheel_search_order_id(cfg.wheel_search_order))
+    push_prop_u32(mut out, CFG_WHEEL_SCROLL_DIRECTION, wheel_scroll_direction_id(cfg.wheel_scroll_direction))
+    push_prop_u32(mut out, CFG_SCROLL_ITEM_SCALING, scroll_item_scaling_id(cfg.scroll_item_scaling))
+    push_prop_bool(mut out, CFG_DEBUG, cfg.debug)
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn bool_to_cfg_str(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+priv fn u32_id_to_cfg_str(v: u32) -> str {
+    match v {
+        0u32 => "0",
+        1u32 => "1",
+        2u32 => "2",
+        _ => "3",
+    }
+}
+
+/// Reads `Config` from `marrow.Save` (`config/mousetweaks.bcfg`), falling back to defaults for missing or invalid keys.
+pub fn config_load() -> Config needs { marrow.Save } {
+    let (cfg, _any_present): (Config, bool) = config_load_with_presence()
+    cfg
+}
+
+priv fn config_load_with_presence() -> (Config, bool) needs { marrow.Save } {
+    let rmb_s: str = marrow.Save.cfg_get(CFG_RMB_TWEAK, CFG_ABSENT)
+    let lmb_with_s: str = marrow.Save.cfg_get(CFG_LMB_TWEAK_WITH_ITEM, CFG_ABSENT)
+    let lmb_without_s: str = marrow.Save.cfg_get(CFG_LMB_TWEAK_WITHOUT_ITEM, CFG_ABSENT)
+    let wheel_s: str = marrow.Save.cfg_get(CFG_WHEEL_TWEAK, CFG_ABSENT)
+    let order_s: str = marrow.Save.cfg_get(CFG_WHEEL_SEARCH_ORDER, CFG_ABSENT)
+    let dir_s: str = marrow.Save.cfg_get(CFG_WHEEL_SCROLL_DIRECTION, CFG_ABSENT)
+    let scale_s: str = marrow.Save.cfg_get(CFG_SCROLL_ITEM_SCALING, CFG_ABSENT)
+    let debug_s: str = marrow.Save.cfg_get(CFG_DEBUG, CFG_ABSENT)
+
+    let any_present: bool = rmb_s != CFG_ABSENT
+        || lmb_with_s != CFG_ABSENT
+        || lmb_without_s != CFG_ABSENT
+        || wheel_s != CFG_ABSENT
+        || order_s != CFG_ABSENT
+        || dir_s != CFG_ABSENT
+        || scale_s != CFG_ABSENT
+        || debug_s != CFG_ABSENT
+
+    let cfg: Config = Config {
+        rmb_tweak: if rmb_s == CFG_ABSENT { true } else { config_parse_bool_or_default(rmb_s, true) }
+        lmb_tweak_with_item: if lmb_with_s == CFG_ABSENT { true } else { config_parse_bool_or_default(lmb_with_s, true) }
+        lmb_tweak_without_item: if lmb_without_s == CFG_ABSENT { true } else { config_parse_bool_or_default(lmb_without_s, true) }
+        wheel_tweak: if wheel_s == CFG_ABSENT { true } else { config_parse_bool_or_default(wheel_s, true) }
+        wheel_search_order: if order_s == CFG_ABSENT {
+            .LastToFirst
+        } else {
+            wheel_search_order_from_id(config_parse_int_or_default(order_s, 1i32))
+        }
+        wheel_scroll_direction: if dir_s == CFG_ABSENT {
+            .Normal
+        } else {
+            wheel_scroll_direction_from_id(config_parse_int_or_default(dir_s, 0i32))
+        }
+        scroll_item_scaling: if scale_s == CFG_ABSENT {
+            .Proportional
+        } else {
+            scroll_item_scaling_from_id(config_parse_int_or_default(scale_s, 0i32))
+        }
+        debug: if debug_s == CFG_ABSENT { false } else { config_parse_bool_or_default(debug_s, false) }
+    }
+    (cfg, any_present)
+}
+
+/// Persists all 8 `Config` keys to `marrow.Save` (`config/mousetweaks.bcfg`) using canonical upstream integer values.
+pub fn config_save(cfg: Config) needs { marrow.Save } {
+    marrow.Save.cfg_set(CFG_RMB_TWEAK, bool_to_cfg_str(cfg.rmb_tweak))
+    marrow.Save.cfg_set(CFG_LMB_TWEAK_WITH_ITEM, bool_to_cfg_str(cfg.lmb_tweak_with_item))
+    marrow.Save.cfg_set(CFG_LMB_TWEAK_WITHOUT_ITEM, bool_to_cfg_str(cfg.lmb_tweak_without_item))
+    marrow.Save.cfg_set(CFG_WHEEL_TWEAK, bool_to_cfg_str(cfg.wheel_tweak))
+    marrow.Save.cfg_set(CFG_WHEEL_SEARCH_ORDER, u32_id_to_cfg_str(wheel_search_order_id(cfg.wheel_search_order)))
+    marrow.Save.cfg_set(CFG_WHEEL_SCROLL_DIRECTION, u32_id_to_cfg_str(wheel_scroll_direction_id(cfg.wheel_scroll_direction)))
+    marrow.Save.cfg_set(CFG_SCROLL_ITEM_SCALING, u32_id_to_cfg_str(scroll_item_scaling_id(cfg.scroll_item_scaling)))
+    marrow.Save.cfg_set(CFG_DEBUG, bool_to_cfg_str(cfg.debug))
+}
+
+/// Loads `Config` from `marrow.Save` and writes default entries when none exist yet, matching upstream `Config.read()`.
+pub fn config_load_or_init() -> Config needs { marrow.Save, marrow.Core } {
+    let (cfg, any_present): (Config, bool) = config_load_with_presence()
+    if !any_present {
+        config_save(cfg)
+        marrow.Core.log(.Info, "Created default config in config/mousetweaks.bcfg.")
+    }
+    cfg
+}
+
+/// Formats a compact single-line summary of `cfg` for `/mousetweaks status` and debug logs.
+pub fn config_summary(cfg: Config) -> str {
+    let rmb: str = bool_to_cfg_str(cfg.rmb_tweak)
+    let lw: str = bool_to_cfg_str(cfg.lmb_tweak_with_item)
+    let lwo: str = bool_to_cfg_str(cfg.lmb_tweak_without_item)
+    let wh: str = bool_to_cfg_str(cfg.wheel_tweak)
+    let ord: u32 = wheel_search_order_id(cfg.wheel_search_order)
+    let dir: u32 = wheel_scroll_direction_id(cfg.wheel_scroll_direction)
+    let scl: u32 = scroll_item_scaling_id(cfg.scroll_item_scaling)
+    let dbg_s: str = bool_to_cfg_str(cfg.debug)
+    "RMBTweak=$rmb LMBTweakWithItem=$lw LMBTweakWithoutItem=$lwo WheelTweak=$wh WheelSearchOrder=$ord WheelScrollDirection=$dir ScrollItemScaling=$scl Debug=$dbg_s"
+}

@@ -1,0 +1,500 @@
+namespace mousetweaks
+
+// Unit and `marrow.SimHost` tests for configuration, localization, client
+// commands, lifecycle hooks, `ConfigScreen`, and `MenuWrite` dispatch.
+
+priv fn ct_has_node(st: marrow.SimState, id: str, role: marrow.UiRole) -> bool {
+    let i: u64 = 0u64
+    while i < st.tree.len() {
+        if st.tree[i].id == id && st.tree[i].role == role {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ct_find_node_rect(st: marrow.SimState, id: str) -> Option<marrow.Rect> {
+    let i: u64 = 0u64
+    while i < st.tree.len() {
+        if st.tree[i].id == id {
+            return .Some(st.tree[i].bounds)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ct_assert_sharp_surfaces(st: marrow.SimState) {
+    let i: u64 = 0u64
+    while i < st.surfaces.len() {
+        let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+        assert style.radius_px == 0u8
+        assert std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        assert std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        assert r.x == std.f32.round(r.x) && r.y == std.f32.round(r.y)
+        assert r.w == std.f32.round(r.w) && r.h == std.f32.round(r.h)
+        i += 1u64
+    }
+}
+
+priv fn ct_set_viewport(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, w: i32, h: i32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = w
+        st.viewport_h = h
+        st.current_clip = marrow.rect(0.0f32, 0.0f32, w.to_f32(), h.to_f32())
+    })
+}
+
+priv fn ct_set_pointer(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f32, y: f32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = x
+        st.pointer_y = y
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ct_zero_alloc_parse_probe(doc: str, cmd: str) -> (Config, ClientCmd) {
+    (config_parse_properties(doc), parse_client_command(cmd))
+}
+
+test "config_defaults_and_enum_roundtrips" {
+    let d: Config = config_default()
+    assert d.rmb_tweak
+    assert d.lmb_tweak_with_item
+    assert d.lmb_tweak_without_item
+    assert d.wheel_tweak
+    assert d.wheel_search_order == .LastToFirst
+    assert d.wheel_scroll_direction == .Normal
+    assert d.scroll_item_scaling == .Proportional
+    assert !d.debug
+
+    assert mouse_button_from_event(0i32) == .Some(.Left)
+    assert mouse_button_from_event(1i32) == .Some(.Right)
+    assert mouse_button_from_event(2i32) is .None
+    assert mouse_button_from_event(-1i32) is .None
+    assert mouse_button_value(.Left) == 0i32
+    assert mouse_button_value(.Right) == 1i32
+
+    assert wheel_search_order_from_id(0i32) == .FirstToLast
+    assert wheel_search_order_from_id(1i32) == .LastToFirst
+    assert wheel_search_order_from_id(99i32) == .LastToFirst
+    assert wheel_search_order_from_id(-5i32) == .LastToFirst
+    assert wheel_search_order_id(.FirstToLast) == 0u32
+    assert wheel_search_order_id(.LastToFirst) == 1u32
+    assert wheel_search_order_next(.FirstToLast) == .LastToFirst
+    assert wheel_search_order_next(.LastToFirst) == .FirstToLast
+
+    assert wheel_scroll_direction_from_id(0i32) == .Normal
+    assert wheel_scroll_direction_from_id(1i32) == .Inverted
+    assert wheel_scroll_direction_from_id(2i32) == .InventoryPositionAware
+    assert wheel_scroll_direction_from_id(3i32) == .InventoryPositionAwareInverted
+    assert wheel_scroll_direction_from_id(42i32) == .InventoryPositionAwareInverted
+    assert wheel_scroll_direction_from_id(-1i32) == .InventoryPositionAwareInverted
+    assert !wheel_scroll_direction_is_inverted(.Normal)
+    assert wheel_scroll_direction_is_inverted(.Inverted)
+    assert !wheel_scroll_direction_is_inverted(.InventoryPositionAware)
+    assert wheel_scroll_direction_is_inverted(.InventoryPositionAwareInverted)
+    assert !wheel_scroll_direction_is_position_aware(.Normal)
+    assert !wheel_scroll_direction_is_position_aware(.Inverted)
+    assert wheel_scroll_direction_is_position_aware(.InventoryPositionAware)
+    assert wheel_scroll_direction_is_position_aware(.InventoryPositionAwareInverted)
+    assert wheel_scroll_direction_next(.Normal) == .Inverted
+    assert wheel_scroll_direction_next(.Inverted) == .InventoryPositionAware
+    assert wheel_scroll_direction_next(.InventoryPositionAware) == .InventoryPositionAwareInverted
+    assert wheel_scroll_direction_next(.InventoryPositionAwareInverted) == .Normal
+
+    assert scroll_item_scaling_from_id(0i32) == .Proportional
+    assert scroll_item_scaling_from_id(1i32) == .AlwaysOne
+    assert scroll_item_scaling_from_id(7i32) == .AlwaysOne
+    assert scroll_item_scaling_next(.Proportional) == .AlwaysOne
+    assert scroll_item_scaling_next(.AlwaysOne) == .Proportional
+    assert scroll_item_scaling_apply(.Proportional, -3.5f64) == -3.5f64
+    assert scroll_item_scaling_apply(.AlwaysOne, -3.5f64) == -1.0f64
+    assert scroll_item_scaling_apply(.AlwaysOne, 0.25f64) == 1.0f64
+    assert scroll_item_scaling_apply(.AlwaysOne, 0.0f64) == 0.0f64
+    assert scroll_item_scaling_apply(.Proportional, std.f64.NAN) == 0.0f64
+    assert scroll_item_scaling_apply(.Proportional, std.f64.INFINITY) == 0.0f64
+    assert scroll_item_scaling_apply(.AlwaysOne, 0.0f64 - std.f64.INFINITY) == 0.0f64
+}
+
+test "config_parse_int_bool_and_properties_edge_cases" {
+    assert config_parse_int_or_default("0", 9i32) == 0i32
+    assert config_parse_int_or_default("  +42 \t", 9i32) == 42i32
+    assert config_parse_int_or_default("-7", 9i32) == -7i32
+    assert config_parse_int_or_default("2147483647", 0i32) == 2_147_483_647i32
+    assert config_parse_int_or_default("-2147483648", 0i32) == -2_147_483_648i32
+    assert config_parse_int_or_default("2147483648", 5i32) == 5i32
+    assert config_parse_int_or_default("-2147483649", 5i32) == 5i32
+    assert config_parse_int_or_default("999999999999999999999", 5i32) == 5i32
+    assert config_parse_int_or_default("", 5i32) == 5i32
+    assert config_parse_int_or_default("-", 5i32) == 5i32
+    assert config_parse_int_or_default("12abc", 5i32) == 5i32
+
+    assert config_parse_bool_or_default("1", false)
+    assert config_parse_bool_or_default("2", false)
+    assert config_parse_bool_or_default("-1", false)
+    assert !config_parse_bool_or_default("0", true)
+    assert config_parse_bool_or_default("TRUE", false)
+    assert config_parse_bool_or_default("On", false)
+    assert !config_parse_bool_or_default("false", true)
+    assert !config_parse_bool_or_default("OFF", true)
+    assert config_parse_bool_or_default("garbage", true)
+    assert !config_parse_bool_or_default("garbage", false)
+
+    // Exact upstream default formatting.
+    let def_txt: str = config_format_properties(config_default())
+    assert def_txt == "RMBTweak=1\nLMBTweakWithItem=1\nLMBTweakWithoutItem=1\nWheelTweak=1\nWheelSearchOrder=1\nWheelScrollDirection=0\nScrollItemScaling=0\nDebug=0\n"
+    assert config_parse_properties(def_txt) == config_default()
+
+    // Round-trip all 4 scroll directions, 2 orders, 2 scalings, and flipped booleans.
+    let custom: Config = Config {
+        rmb_tweak: false
+        lmb_tweak_with_item: false
+        lmb_tweak_without_item: true
+        wheel_tweak: false
+        wheel_search_order: .FirstToLast
+        wheel_scroll_direction: .InventoryPositionAwareInverted
+        scroll_item_scaling: .AlwaysOne
+        debug: true
+    }
+    let encoded: str = config_format_properties(custom)
+    assert config_parse_properties(encoded) == custom
+
+    // Comments, CRLF, colon delimiter, whitespace, unknown keys, malformed values.
+    let messy: str = "# header\r\n! bang comment\r\n  RMBTweak = 0 \r\nLMBTweakWithItem: false\r\nWheelTweak=notanumber\r\nWheelSearchOrder=0\r\nWheelScrollDirection = 2\r\nScrollItemScaling=1\r\nDebug=1\r\nUnknownKey=999\r\nno_separator_line\r\n"
+    let (parsed, cmd): (Config, ClientCmd) = ct_zero_alloc_parse_probe(messy, "  mousetweaks   reload ")
+    assert !parsed.rmb_tweak
+    assert !parsed.lmb_tweak_with_item
+    assert parsed.lmb_tweak_without_item
+    assert parsed.wheel_tweak
+    assert parsed.wheel_search_order == .FirstToLast
+    assert parsed.wheel_scroll_direction == .InventoryPositionAware
+    assert parsed.scroll_item_scaling == .AlwaysOne
+    assert parsed.debug
+    assert cmd == .Reload
+
+    // UTF-8 BOM handling.
+    let bom_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_b.push_byte(0xEFu8)
+    bom_b.push_byte(0xBBu8)
+    bom_b.push_byte(0xBFu8)
+    bom_b.push_str("RMBTweak=0\n")
+    let bom_s: str = try { bom_b.to_str()? } catch { std.Malformed { .. } => "" }
+    assert !config_parse_properties(bom_s).rmb_tweak
+
+    // Oversized input fails closed to defaults.
+    let huge_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CONFIG_MAX_PROPERTIES_BYTES + 16u64)
+    huge_b.push_str("RMBTweak=0\n")
+    while huge_b.len() <= CONFIG_MAX_PROPERTIES_BYTES {
+        huge_b.push_byte('#')
+    }
+    let huge_s: str = try { huge_b.to_str()? } catch { std.Malformed { .. } => "" }
+    assert config_parse_properties(huge_s) == config_default()
+}
+
+test "client_command_parsing" {
+    assert parse_client_command("") == .Ignore
+    assert parse_client_command("give @p stone") == .Ignore
+    assert parse_client_command("mousetweaks2") == .Ignore
+    assert parse_client_command("mousetweaks_extra") == .Ignore
+    assert parse_client_command("mousetweak") == .Ignore
+    assert parse_client_command("mousetweaks") == .OpenConfig
+    assert parse_client_command("  MouseTweaks  ") == .OpenConfig
+    assert parse_client_command("mousetweaks config") == .OpenConfig
+    assert parse_client_command("mousetweaks OPTIONS") == .OpenConfig
+    assert parse_client_command("mousetweaks reload") == .Reload
+    assert parse_client_command("mousetweaks reset") == .Reset
+    assert parse_client_command("mousetweaks status") == .Status
+    assert parse_client_command("mousetweaks help") == .Help
+    assert parse_client_command("mousetweaks bogus") == .Help
+}
+
+test "simhost_lifecycle_config_persistence_and_commands" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+        // First init writes all 8 default keys.
+        assert marrow.Save.cfg_get(CFG_RMB_TWEAK, "") == "1"
+        assert marrow.Save.cfg_get(CFG_LMB_TWEAK_WITH_ITEM, "") == "1"
+        assert marrow.Save.cfg_get(CFG_LMB_TWEAK_WITHOUT_ITEM, "") == "1"
+        assert marrow.Save.cfg_get(CFG_WHEEL_TWEAK, "") == "1"
+        assert marrow.Save.cfg_get(CFG_WHEEL_SEARCH_ORDER, "") == "1"
+        assert marrow.Save.cfg_get(CFG_WHEEL_SCROLL_DIRECTION, "") == "0"
+        assert marrow.Save.cfg_get(CFG_SCROLL_ITEM_SCALING, "") == "0"
+        assert marrow.Save.cfg_get(CFG_DEBUG, "") == "0"
+
+        // Unrelated command passes through without cancelling.
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_command_text(s, "gamemode survival")
+        on_client_command()
+        assert !marrow.sim_event_cancelled(s)
+
+        // External config edit + on_config_reload + /mousetweaks reset.
+        marrow.Save.cfg_set(CFG_RMB_TWEAK, "0")
+        marrow.Save.cfg_set(CFG_WHEEL_SCROLL_DIRECTION, "2")
+        marrow.Save.cfg_set(CFG_DEBUG, "1")
+        on_config_reload()
+        assert !config_load().rmb_tweak
+
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_command_text(s, "mousetweaks status")
+        on_client_command()
+        assert marrow.sim_event_cancelled(s)
+
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_command_text(s, "mousetweaks reset")
+        on_client_command()
+        assert marrow.sim_event_cancelled(s)
+        assert marrow.Save.cfg_get(CFG_RMB_TWEAK, "") == "1"
+        assert marrow.Save.cfg_get(CFG_WHEEL_SCROLL_DIRECTION, "") == "0"
+        assert marrow.Save.cfg_get(CFG_DEBUG, "") == "0"
+
+        // Deferred open when ChatScreen is still open during /mousetweaks.
+        marrow.sim_set_gui_screen(s, true, 0u32)
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_command_text(s, "mousetweaks")
+        on_client_command()
+        assert marrow.sim_event_cancelled(s)
+        assert marrow.Ui.gui_screen_id() == 0u32
+        // Still open for 1 tick -> stays queued.
+        on_client_tick()
+        assert marrow.Ui.gui_screen_id() == 0u32
+        // ChatScreen closes -> next tick opens CONFIG_SCREEN_ID.
+        marrow.sim_set_gui_screen(s, false, 0u32)
+        on_client_tick()
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+
+        // Escape saves and closes the screen and cancels the Escape event.
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+        on_input()
+        assert marrow.sim_event_cancelled(s)
+        assert !marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == 0u32
+
+        // Deferred open expires after PENDING_OPEN_TIMEOUT_TICKS if another screen stays open.
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_gui_screen(s, true, 0u32)
+        marrow.sim_set_command_text(s, "mousetweaks config")
+        on_client_command()
+        let t: u32 = 0u32
+        while t <= PENDING_OPEN_TIMEOUT_TICKS.to_u32() {
+            on_client_tick()
+            t += 1u32
+        }
+        marrow.sim_set_gui_screen(s, false, 0u32)
+        on_client_tick()
+        assert !marrow.Ui.gui_screen_open()
+
+        // Shutdown cleans up and is idempotent; no ghost screen on re-init.
+        marrow.sim_set_command_text(s, "mousetweaks")
+        on_client_command()
+        assert marrow.Ui.gui_screen_open()
+        on_shutdown()
+        assert !marrow.Ui.gui_screen_open()
+        assert marrow.Core.state_handle_get() == 0u64
+        on_shutdown()
+        on_init()
+        assert !marrow.Ui.gui_screen_open()
+        on_shutdown()
+    }
+}
+
+test "simhost_config_screen_all_controls_resolutions_and_no_leak" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    // Test both 1280x720 (guiScale 2 -> 640x360), 3440x1440 (guiScale 3 -> 1146x480), and compact 320x240.
+    let sizes: [(i32, i32); 3] = [(640i32, 360i32), (1146i32, 480i32), (320i32, 240i32)]
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // Closed screen: zero HUD draw calls.
+        ct_set_viewport(s, 640i32, 360i32)
+        on_hud_2d()
+        let closed_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+            st.surfaces.len() == 0u64 && st.tree.len() == 0u64 && st.nine_slice_draws.len() == 0u64
+        })
+        assert closed_ok
+
+        // Foreign screen (even with same screen_id when not opened by us): zero HUD leak.
+        marrow.sim_set_gui_screen(s, true, CONFIG_SCREEN_ID.to_u32())
+        on_hud_2d()
+        let foreign_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+            st.surfaces.len() == 0u64 && st.tree.len() == 0u64
+        })
+        assert foreign_ok
+        marrow.sim_set_gui_screen(s, false, 0u32)
+
+        // Open via /mousetweaks.
+        marrow.sim_set_command_text(s, "mousetweaks")
+        on_client_command()
+        assert marrow.Ui.gui_screen_open()
+
+        let si: u64 = 0u64
+        while si < 3u64 {
+            let (vw, vh): (i32, i32) = sizes[si]
+            marrow.sim_advance_frame(s)
+            ct_set_viewport(s, vw, vh)
+            ct_set_pointer(s, 2.0f32, 2.0f32)
+            on_hud_2d()
+            let frame_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+                ct_assert_sharp_surfaces(st)
+                assert ct_has_node(st, UI_ID_PANEL, .Panel)
+                assert ct_has_node(st, UI_ID_TITLE, .Text)
+                assert ct_has_node(st, UI_ID_RMB_TWEAK, .Button)
+                assert ct_has_node(st, UI_ID_LMB_WITH_ITEM, .Button)
+                assert ct_has_node(st, UI_ID_WHEEL_TWEAK, .Button)
+                assert ct_has_node(st, UI_ID_LMB_WITHOUT_ITEM, .Button)
+                assert ct_has_node(st, UI_ID_SEARCH_ORDER, .Button)
+                assert ct_has_node(st, UI_ID_SCROLL_DIR, .Button)
+                assert ct_has_node(st, UI_ID_SCROLL_SCALING, .Button)
+                assert ct_has_node(st, UI_ID_DEBUG, .Button)
+                assert ct_has_node(st, UI_ID_DONE, .Button)
+                assert st.exclusions.len() == 1u64
+                assert st.current_layer == .Base
+                assert st.layer_stack.len() == 0u64
+                assert st.clip_stack.len() == 0u64
+                if ct_find_node_rect(st, UI_ID_PANEL) is .Some(pr) {
+                    assert pr.x >= 0.0f32 && pr.y >= 0.0f32
+                    assert pr.x + pr.w <= vw.to_f32()
+                    assert pr.y + pr.h <= vh.to_f32()
+                } else {
+                    assert false
+                }
+                true
+            })
+            assert frame_ok
+            si += 1u64
+        }
+
+        // Click every single one of the 8 option buttons and verify persistence.
+        marrow.sim_advance_frame(s)
+        ct_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_RMB_TWEAK)
+        marrow.sim_click(s, UI_ID_LMB_WITH_ITEM)
+        marrow.sim_click(s, UI_ID_WHEEL_TWEAK)
+        marrow.sim_click(s, UI_ID_LMB_WITHOUT_ITEM)
+        marrow.sim_click(s, UI_ID_SEARCH_ORDER)
+        marrow.sim_click(s, UI_ID_SCROLL_DIR)
+        marrow.sim_click(s, UI_ID_SCROLL_SCALING)
+        marrow.sim_click(s, UI_ID_DEBUG)
+        on_hud_2d()
+
+        let c1: Config = config_load()
+        assert !c1.rmb_tweak
+        assert !c1.lmb_tweak_with_item
+        assert !c1.wheel_tweak
+        assert !c1.lmb_tweak_without_item
+        assert c1.wheel_search_order == .FirstToLast
+        assert c1.wheel_scroll_direction == .Inverted
+        assert c1.scroll_item_scaling == .AlwaysOne
+        assert c1.debug
+
+        // Cycle Scroll Direction through remaining 3 states back to Normal.
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, UI_ID_SCROLL_DIR)
+        on_hud_2d()
+        assert config_load().wheel_scroll_direction == .InventoryPositionAware
+
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, UI_ID_SCROLL_DIR)
+        on_hud_2d()
+        assert config_load().wheel_scroll_direction == .InventoryPositionAwareInverted
+
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, UI_ID_SCROLL_DIR)
+        on_hud_2d()
+        assert config_load().wheel_scroll_direction == .Normal
+
+        // Hover a button to verify tooltip keeps layer/clip stacks balanced.
+        let rmb_r: Option<marrow.Rect> = std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(
+            s,
+            |mut st: marrow.SimState| -> Option<marrow.Rect> { ct_find_node_rect(st, UI_ID_RMB_TWEAK) },
+        )
+        if rmb_r is .Some(rr) {
+            marrow.sim_advance_frame(s)
+            ct_set_pointer(s, rr.x + 8.0f32, rr.y + 8.0f32)
+            on_hud_2d()
+            let tip_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+                st.current_layer == .Base && st.layer_stack.len() == 0u64 && st.clip_stack.len() == 0u64
+            })
+            assert tip_ok
+        } else {
+            assert false
+        }
+
+        // Click Done -> saves and closes.
+        marrow.sim_advance_frame(s)
+        marrow.sim_click(s, UI_ID_DONE)
+        on_hud_2d()
+        assert !marrow.Ui.gui_screen_open()
+        assert !config_load().rmb_tweak
+        assert config_load().debug
+
+        // Zero-size viewport is a safe no-op.
+        let tmp_cfg: Config = config_default()
+        let tmp_lbl: ConfigLabels = config_labels_default()
+        ct_set_viewport(s, 0i32, 0i32)
+        let zr: ConfigScreenResult = render_config_screen(mut tmp_cfg, tmp_lbl)
+        assert !zr.changed && !zr.close_requested
+
+        on_shutdown()
+    }
+}
+
+test "simhost_localization_and_menu_write_dispatch" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    let title_h: u64 = std.hash.xxh64("mousetweaks.config.title", 0u64)
+    let bad_h: u64 = std.hash.xxh64("mousetweaks.config.done", 0u64)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let ok_bytes: Vec<u8> = std.bytes.of_str("Options de Mouse Tweaks")
+        st.locale.insert(title_h, move ok_bytes)
+        let bad_bytes: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8]
+        st.locale.insert(bad_h, move bad_bytes)
+    })
+
+    provide { marrow.SimHost(s) } {
+        let lbl: ConfigLabels = config_labels_load()
+        assert lbl.title == "Options de Mouse Tweaks"
+        // Invalid UTF-8 falls back cleanly to English.
+        assert lbl.done == "Done"
+        // Missing key falls back cleanly to English.
+        assert lbl.rmb_tweak == "RMB Tweak"
+
+        // MenuWrite dispatch forwards FIFO clicks and stops on mismatch/invalid slot.
+        let empty_slots: [marrow.StackHandle; 4] = [marrow.stack_handle_empty(); 4]
+        let no_data: [i32; 0] = []
+        marrow.sim_set_menu(s, 0u64, 7i32, 1i32, 2u32, empty_slots, marrow.stack_handle_empty(), no_data)
+
+        let clicks: [SlotClick; 3] = [
+            SlotClick { slot: 0i32, button: .Right, shift: false },
+            SlotClick { slot: 2i32, button: .Left, shift: true },
+            SlotClick { slot: 1i32, button: .Left, shift: false },
+        ]
+        assert dispatch_slot_clicks(999i32, clicks, 3u32) == 0u32
+        assert dispatch_slot_clicks(7i32, clicks, 3u32) == 3u32
+
+        let bad_clicks: [SlotClick; 2] = [
+            SlotClick { slot: 0i32, button: .Left, shift: false },
+            SlotClick { slot: -1i32, button: .Left, shift: false },
+        ]
+        assert dispatch_slot_clicks(7i32, bad_clicks, 2u32) == 1u32
+    }
+
+    let act_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        assert st.menu_actions.len() == 4u64
+        assert st.menu_actions[0u64].slot == 0i32 && st.menu_actions[0u64].button == 1i32 && st.menu_actions[0u64].kind == marrow.MENU_CLICK_PICKUP
+        assert st.menu_actions[1u64].slot == 2i32 && st.menu_actions[1u64].button == 0i32 && st.menu_actions[1u64].kind == marrow.MENU_CLICK_QUICK_MOVE
+        assert st.menu_actions[2u64].slot == 1i32 && st.menu_actions[2u64].button == 0i32 && st.menu_actions[2u64].kind == marrow.MENU_CLICK_PICKUP
+        true
+    })
+    assert act_ok
+}

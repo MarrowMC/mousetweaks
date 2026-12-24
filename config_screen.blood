@@ -1,0 +1,400 @@
+namespace mousetweaks
+
+// Native Minecraft-styled `Mouse Tweaks Options` screen built strictly with
+// `kit_vanilla` (`marrow.Ui`) on the integer pixel grid (`radius_px == 0`).
+
+/// Non-zero local screen ID passed to `marrow.Ui.open_local_screen` (`0x4D54` = `"MT"`).
+pub const CONFIG_SCREEN_ID: u16 = 0x4D54u16
+
+/// Semantic widget ID for the config screen panel.
+pub const UI_ID_PANEL: str = "mousetweaks.config.panel"
+/// Semantic widget ID for the centered title label.
+pub const UI_ID_TITLE: str = "mousetweaks.config.title"
+/// Semantic widget ID for the `RMBTweak` toggle button.
+pub const UI_ID_RMB_TWEAK: str = "mousetweaks.config.rmb_tweak"
+/// Semantic widget ID for the `LMBTweakWithItem` toggle button.
+pub const UI_ID_LMB_WITH_ITEM: str = "mousetweaks.config.lmb_tweak_with_item"
+/// Semantic widget ID for the `WheelTweak` toggle button.
+pub const UI_ID_WHEEL_TWEAK: str = "mousetweaks.config.wheel_tweak"
+/// Semantic widget ID for the `LMBTweakWithoutItem` toggle button.
+pub const UI_ID_LMB_WITHOUT_ITEM: str = "mousetweaks.config.lmb_tweak_without_item"
+/// Semantic widget ID for the `WheelSearchOrder` cycle button.
+pub const UI_ID_SEARCH_ORDER: str = "mousetweaks.config.wheel_search_order"
+/// Semantic widget ID for the `WheelScrollDirection` cycle button.
+pub const UI_ID_SCROLL_DIR: str = "mousetweaks.config.wheel_scroll_direction"
+/// Semantic widget ID for the `ScrollItemScaling` cycle button.
+pub const UI_ID_SCROLL_SCALING: str = "mousetweaks.config.scroll_item_scaling"
+/// Semantic widget ID for the `Debug` toggle button.
+pub const UI_ID_DEBUG: str = "mousetweaks.config.debug"
+/// Semantic widget ID for the `Done` button.
+pub const UI_ID_DONE: str = "mousetweaks.config.done"
+
+priv const BACKDROP_RGBA: u32 = 0x00000099u32
+priv const TITLE_RGBA: u32 = 0xFFFFFFFFu32
+priv const BTN_H: f32 = 20.0f32
+priv const ROW_STEP: f32 = 24.0f32
+priv const COL_GAP: f32 = 10.0f32
+priv const PAD_X: f32 = 10.0f32
+priv const TITLE_H: f32 = 24.0f32
+priv const DONE_GAP: f32 = 10.0f32
+priv const PAD_BOTTOM: f32 = 10.0f32
+priv const MIN_INNER_W: f32 = 310.0f32
+priv const MAX_INNER_W: f32 = 440.0f32
+priv const BTN_TEXT_PAD: f32 = 16.0f32
+
+/// Result of rendering one frame of the Mouse Tweaks options screen.
+@derive(Copy, Eq)
+pub struct ConfigScreenResult {
+    /// `true` when at least one option changed on this frame.
+    pub changed: bool
+    /// `true` when the player clicked `Done` to close the screen.
+    pub close_requested: bool
+}
+
+/// Cached localized labels for `ConfigScreen`, loaded on open or config reload.
+pub struct ConfigLabels {
+    /// Screen title.
+    pub title: str
+    /// Boolean `ON` label.
+    pub on_text: str
+    /// Boolean `OFF` label.
+    pub off_text: str
+    /// `Done` button label.
+    pub done: str
+    /// `RMBTweak` label.
+    pub rmb_tweak: str
+    /// `RMBTweak` tooltip.
+    pub rmb_tweak_tip: str
+    /// `LMBTweakWithItem` label.
+    pub lmb_with: str
+    /// `LMBTweakWithItem` tooltip.
+    pub lmb_with_tip: str
+    /// `LMBTweakWithoutItem` label.
+    pub lmb_without: str
+    /// `LMBTweakWithoutItem` tooltip.
+    pub lmb_without_tip: str
+    /// `WheelTweak` label.
+    pub wheel_tweak: str
+    /// `WheelTweak` tooltip.
+    pub wheel_tweak_tip: str
+    /// `WheelSearchOrder` label.
+    pub search_order: str
+    /// `WheelSearchOrder.FirstToLast` label.
+    pub order_first: str
+    /// `WheelSearchOrder.LastToFirst` label.
+    pub order_last: str
+    /// `WheelSearchOrder` tooltip.
+    pub search_order_tip: str
+    /// `WheelScrollDirection` label.
+    pub scroll_dir: str
+    /// `WheelScrollDirection.Normal` label.
+    pub dir_normal: str
+    /// `WheelScrollDirection.Inverted` label.
+    pub dir_inverted: str
+    /// `WheelScrollDirection.InventoryPositionAware` label.
+    pub dir_pos_aware: str
+    /// `WheelScrollDirection.InventoryPositionAwareInverted` label.
+    pub dir_pos_aware_inv: str
+    /// `WheelScrollDirection` tooltip.
+    pub scroll_dir_tip: str
+    /// `ScrollItemScaling` label.
+    pub scroll_scaling: str
+    /// `ScrollItemScaling.Proportional` label.
+    pub scale_prop: str
+    /// `ScrollItemScaling.AlwaysOne` label.
+    pub scale_one: str
+    /// `ScrollItemScaling` tooltip.
+    pub scroll_scaling_tip: str
+    /// `Debug` label.
+    pub debug: str
+    /// `Debug` tooltip.
+    pub debug_tip: str
+}
+
+/// Returns built-in English `ConfigLabels` matching upstream `ConfigScreen.java` and `en_us.json`.
+pub fn config_labels_default() -> ConfigLabels {
+    ConfigLabels {
+        title: "Mouse Tweaks Options"
+        on_text: "ON"
+        off_text: "OFF"
+        done: "Done"
+        rmb_tweak: "RMB Tweak"
+        rmb_tweak_tip: "Hold RMB and drag to place 1 item\nper pass, including revisited slots."
+        lmb_with: "LMB Tweak With Item"
+        lmb_with_tip: "Pick up and drag with LMB to gather\nmatching stacks, or hold Shift to move."
+        lmb_without: "LMB Tweak Without Item"
+        lmb_without_tip: "Hold Shift and drag with LMB and an\nempty cursor to quick-move slots."
+        wheel_tweak: "Wheel Tweak"
+        wheel_tweak_tip: "Scroll over a slot to push or pull\nitems between inventories."
+        search_order: "Wheel Tweak Search Order"
+        order_first: "First to Last"
+        order_last: "Last to First"
+        search_order_tip: "Slot scan order used when pulling\nmatching items with the scroll wheel."
+        scroll_dir: "Scroll Direction"
+        dir_normal: "Down to Push, Up to Pull"
+        dir_inverted: "Up to Push, Down to Pull"
+        dir_pos_aware: "Inventory Position Aware"
+        dir_pos_aware_inv: "Inventory Position Aware, Inverted"
+        scroll_dir_tip: "Controls whether scrolling up or down\npushes items to the other inventory."
+        scroll_scaling: "Scroll Scaling"
+        scale_prop: "Multiple Wheel Clicks Move Multiple Items"
+        scale_one: "Always Move One Item (macOS Compatibility)"
+        scroll_scaling_tip: "Scales items moved by wheel delta,\nor clamps each scroll event to 1."
+        debug: "Debug Mode"
+        debug_tip: "Logs screen handler changes and\ninput events to the game log."
+    }
+}
+
+/// Resolves a localization key via `marrow.Assets.localize` (`xxh64(key, 0)`), returning `fallback` when absent or invalid UTF-8.
+pub fn localize_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let h: u64 = std.hash.xxh64(key, 0u64)
+    let buf: [u8; 256] = [0u8; 256]
+    let total: u32 = marrow.Assets.localize(h, mut buf)
+    if total == 0u32 || total.to_u64() > 256u64 {
+        return fallback.clone()
+    }
+    let n: u64 = total.to_u64()
+    if !std.bytes.is_valid_utf8(buf[0u64..n]) {
+        return fallback.clone()
+    }
+    try { std.text.from_utf8_slice(buf[0u64..n])? } catch { std.Malformed { .. } => fallback.clone() }
+}
+
+/// Loads `ConfigLabels` from `marrow.Assets.localize` with built-in `en_us` fallbacks.
+pub fn config_labels_load() -> ConfigLabels needs { marrow.Assets } {
+    let d: ConfigLabels = config_labels_default()
+    ConfigLabels {
+        title: localize_or("mousetweaks.config.title", d.title)
+        on_text: localize_or("mousetweaks.config.on", d.on_text)
+        off_text: localize_or("mousetweaks.config.off", d.off_text)
+        done: localize_or("mousetweaks.config.done", d.done)
+        rmb_tweak: localize_or("mousetweaks.config.rmb_tweak", d.rmb_tweak)
+        rmb_tweak_tip: localize_or("mousetweaks.config.rmb_tweak.tooltip", d.rmb_tweak_tip)
+        lmb_with: localize_or("mousetweaks.config.lmb_tweak_with_item", d.lmb_with)
+        lmb_with_tip: localize_or("mousetweaks.config.lmb_tweak_with_item.tooltip", d.lmb_with_tip)
+        lmb_without: localize_or("mousetweaks.config.lmb_tweak_without_item", d.lmb_without)
+        lmb_without_tip: localize_or("mousetweaks.config.lmb_tweak_without_item.tooltip", d.lmb_without_tip)
+        wheel_tweak: localize_or("mousetweaks.config.wheel_tweak", d.wheel_tweak)
+        wheel_tweak_tip: localize_or("mousetweaks.config.wheel_tweak.tooltip", d.wheel_tweak_tip)
+        search_order: localize_or("mousetweaks.config.wheel_search_order", d.search_order)
+        order_first: localize_or("mousetweaks.config.wheel_search_order.first_to_last", d.order_first)
+        order_last: localize_or("mousetweaks.config.wheel_search_order.last_to_first", d.order_last)
+        search_order_tip: localize_or("mousetweaks.config.wheel_search_order.tooltip", d.search_order_tip)
+        scroll_dir: localize_or("mousetweaks.config.wheel_scroll_direction", d.scroll_dir)
+        dir_normal: localize_or("mousetweaks.config.wheel_scroll_direction.normal", d.dir_normal)
+        dir_inverted: localize_or("mousetweaks.config.wheel_scroll_direction.inverted", d.dir_inverted)
+        dir_pos_aware: localize_or("mousetweaks.config.wheel_scroll_direction.position_aware", d.dir_pos_aware)
+        dir_pos_aware_inv: localize_or("mousetweaks.config.wheel_scroll_direction.position_aware_inverted", d.dir_pos_aware_inv)
+        scroll_dir_tip: localize_or("mousetweaks.config.wheel_scroll_direction.tooltip", d.scroll_dir_tip)
+        scroll_scaling: localize_or("mousetweaks.config.scroll_item_scaling", d.scroll_scaling)
+        scale_prop: localize_or("mousetweaks.config.scroll_item_scaling.proportional", d.scale_prop)
+        scale_one: localize_or("mousetweaks.config.scroll_item_scaling.always_one", d.scale_one)
+        scroll_scaling_tip: localize_or("mousetweaks.config.scroll_item_scaling.tooltip", d.scroll_scaling_tip)
+        debug: localize_or("mousetweaks.config.debug", d.debug)
+        debug_tip: localize_or("mousetweaks.config.debug.tooltip", d.debug_tip)
+    }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn measure_pair_w(prefix: str, val: str) -> f32 needs { marrow.Ui } {
+    let pw: f32 = marrow.Ui.measure_text(prefix, 0u8, 1.0f32, marrow.GLYPH_FLAG_RICH)
+    let sw: f32 = marrow.Ui.measure_text(": ", 0u8, 1.0f32, marrow.GLYPH_FLAG_RICH)
+    let vw: f32 = marrow.Ui.measure_text(val, 0u8, 1.0f32, marrow.GLYPH_FLAG_RICH)
+    let total: f32 = pw + sw + vw
+    if std.f32.is_finite(total) && total > 0.0f32 { total } else { 0.0f32 }
+}
+
+priv fn compute_inner_width(lbl: ConfigLabels, vw: f32) -> f32 needs { marrow.Ui } {
+    let half_need: f32 = 150.0f32
+    half_need = max_f32(half_need, measure_pair_w(lbl.rmb_tweak, lbl.off_text) + BTN_TEXT_PAD)
+    half_need = max_f32(half_need, measure_pair_w(lbl.lmb_with, lbl.off_text) + BTN_TEXT_PAD)
+    half_need = max_f32(half_need, measure_pair_w(lbl.wheel_tweak, lbl.off_text) + BTN_TEXT_PAD)
+    half_need = max_f32(half_need, measure_pair_w(lbl.lmb_without, lbl.off_text) + BTN_TEXT_PAD)
+
+    let full_need: f32 = max_f32(MIN_INNER_W, half_need * 2.0f32 + COL_GAP)
+    full_need = max_f32(full_need, measure_pair_w(lbl.search_order, lbl.order_first) + BTN_TEXT_PAD)
+    full_need = max_f32(full_need, measure_pair_w(lbl.search_order, lbl.order_last) + BTN_TEXT_PAD)
+    full_need = max_f32(full_need, measure_pair_w(lbl.scroll_dir, lbl.dir_normal) + BTN_TEXT_PAD)
+    full_need = max_f32(full_need, measure_pair_w(lbl.scroll_dir, lbl.dir_inverted) + BTN_TEXT_PAD)
+    full_need = max_f32(full_need, measure_pair_w(lbl.scroll_dir, lbl.dir_pos_aware) + BTN_TEXT_PAD)
+    full_need = max_f32(full_need, measure_pair_w(lbl.scroll_dir, lbl.dir_pos_aware_inv) + BTN_TEXT_PAD)
+    full_need = max_f32(full_need, measure_pair_w(lbl.scroll_scaling, lbl.scale_prop) + BTN_TEXT_PAD)
+    full_need = max_f32(full_need, measure_pair_w(lbl.scroll_scaling, lbl.scale_one) + BTN_TEXT_PAD)
+    full_need = max_f32(full_need, measure_pair_w(lbl.debug, lbl.off_text) + BTN_TEXT_PAD)
+
+    let max_avail: f32 = max_f32(120.0f32, vw - PAD_X * 2.0f32 - 12.0f32)
+    let clamped: f32 = min_f32(min_f32(full_need, MAX_INNER_W), max_avail)
+    // Keep inner width even so the two half-width columns are identical in integer pixels.
+    let floored: f32 = std.f32.floor(clamped)
+    let as_i: i32 = floored.to_i32()
+    if (as_i % 2i32) != 0i32 && floored > 120.0f32 {
+        floored - 1.0f32
+    } else {
+        floored
+    }
+}
+
+priv fn draw_bool_cycle(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    prefix: str,
+    off_text: str,
+    on_text: str,
+    val: bool,
+    r: marrow.Rect,
+) -> bool needs { marrow.Ui } {
+    let opts: [str; 2] = [off_text.clone(), on_text.clone()]
+    let cur: u32 = if val { 1u32 } else { 0u32 }
+    marrow.Ui.push_clip(r)
+    let next: u32 = kit_vanilla.mc_cycle_button_sdk(th, id, prefix, opts, cur, r)
+    marrow.Ui.pop_clip()
+    next != 0u32
+}
+
+priv fn draw_enum_cycle(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    prefix: str,
+    opts: [str],
+    cur: u32,
+    r: marrow.Rect,
+) -> u32 needs { marrow.Ui } {
+    marrow.Ui.push_clip(r)
+    let next: u32 = kit_vanilla.mc_cycle_button_sdk(th, id, prefix, opts, cur, r)
+    marrow.Ui.pop_clip()
+    next
+}
+
+/// Renders and updates the native Minecraft-styled `Mouse Tweaks Options` screen.
+///
+/// Mirrors the 8 controls and `Done` button of upstream `ConfigScreen.java` inside a centered,
+/// integer-snapped dark-slate 9-slice panel over a dimmed backdrop, and publishes a HUD
+/// exclusion rectangle so overlays such as JEI never overlap it.
+pub fn render_config_screen(mut cfg: Config, lbl: ConfigLabels) -> ConfigScreenResult needs { marrow.Ui } {
+    let (raw_vw, raw_vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(raw_vw) || !std.f32.is_finite(raw_vh) || raw_vw <= 0.0f32 || raw_vh <= 0.0f32 {
+        return ConfigScreenResult { changed: false, close_requested: false }
+    }
+    let vw: f32 = std.f32.floor(raw_vw)
+    let vh: f32 = std.f32.floor(raw_vh)
+    if vw < 64.0f32 || vh < 64.0f32 {
+        return ConfigScreenResult { changed: false, close_requested: false }
+    }
+
+    // Dimmed full-viewport backdrop on Bg layer; capture mouse so clicks never leak.
+    marrow.Ui.push_layer(.Bg)
+    marrow.Ui.surface(
+        marrow.rect(0.0f32, 0.0f32, vw, vh),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: BACKDROP_RGBA
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+    marrow.Ui.pop_layer()
+    marrow.Ui.capture_mouse()
+
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let inner_w: f32 = compute_inner_width(lbl, vw)
+    let panel_w: f32 = inner_w + PAD_X * 2.0f32
+    let rows_h: f32 = ROW_STEP * 5.0f32 + BTN_H
+    let panel_h: f32 = TITLE_H + rows_h + DONE_GAP + BTN_H + PAD_BOTTOM
+    let panel_x: f32 = std.f32.floor((vw - panel_w) * 0.5f32)
+    let panel_y: f32 = std.f32.floor(max_f32(4.0f32, (vh - panel_h) * 0.5f32))
+    let panel_r: marrow.Rect = marrow.rect(panel_x, panel_y, panel_w, panel_h)
+
+    // Draw stepped-notch 9-slice panel (empty title so we can center the title like upstream).
+    kit_vanilla.container_panel_sdk(th, UI_ID_PANEL, "", panel_r)
+
+    let title_w: f32 = marrow.Ui.measure_text(lbl.title, 0u8, 1.0f32, marrow.GLYPH_FLAG_RICH)
+    let safe_tw: f32 = if std.f32.is_finite(title_w) && title_w > 0.0f32 { title_w } else { 0.0f32 }
+    let title_x: f32 = std.f32.floor(max_f32(panel_x + PAD_X, panel_x + (panel_w - safe_tw) * 0.5f32))
+    let title_y: f32 = panel_y + 8.0f32
+    kit_vanilla.mc_label_styled_sdk(UI_ID_TITLE, lbl.title, title_x, title_y, 1.0f32, TITLE_RGBA, true)
+
+    let left_x: f32 = panel_x + PAD_X
+    let half_w: f32 = std.f32.floor((inner_w - COL_GAP) * 0.5f32)
+    let right_x: f32 = left_x + half_w + COL_GAP
+    let row0_y: f32 = panel_y + TITLE_H
+
+    let r_rmb: marrow.Rect = marrow.rect(left_x, row0_y, half_w, BTN_H)
+    let r_lmb_with: marrow.Rect = marrow.rect(right_x, row0_y, half_w, BTN_H)
+    let r_wheel: marrow.Rect = marrow.rect(left_x, row0_y + ROW_STEP, half_w, BTN_H)
+    let r_lmb_without: marrow.Rect = marrow.rect(right_x, row0_y + ROW_STEP, half_w, BTN_H)
+    let r_order: marrow.Rect = marrow.rect(left_x, row0_y + ROW_STEP * 2.0f32, inner_w, BTN_H)
+    let r_dir: marrow.Rect = marrow.rect(left_x, row0_y + ROW_STEP * 3.0f32, inner_w, BTN_H)
+    let r_scale: marrow.Rect = marrow.rect(left_x, row0_y + ROW_STEP * 4.0f32, inner_w, BTN_H)
+    let r_debug: marrow.Rect = marrow.rect(left_x, row0_y + ROW_STEP * 5.0f32, inner_w, BTN_H)
+
+    let done_w: f32 = min_f32(200.0f32, inner_w)
+    let done_x: f32 = std.f32.floor(panel_x + (panel_w - done_w) * 0.5f32)
+    let done_y: f32 = row0_y + rows_h + DONE_GAP
+    let r_done: marrow.Rect = marrow.rect(done_x, done_y, done_w, BTN_H)
+
+    let before: Config = cfg
+
+    cfg.rmb_tweak = draw_bool_cycle(th, UI_ID_RMB_TWEAK, lbl.rmb_tweak, lbl.off_text, lbl.on_text, cfg.rmb_tweak, r_rmb)
+    cfg.lmb_tweak_with_item = draw_bool_cycle(th, UI_ID_LMB_WITH_ITEM, lbl.lmb_with, lbl.off_text, lbl.on_text, cfg.lmb_tweak_with_item, r_lmb_with)
+    cfg.wheel_tweak = draw_bool_cycle(th, UI_ID_WHEEL_TWEAK, lbl.wheel_tweak, lbl.off_text, lbl.on_text, cfg.wheel_tweak, r_wheel)
+    cfg.lmb_tweak_without_item = draw_bool_cycle(th, UI_ID_LMB_WITHOUT_ITEM, lbl.lmb_without, lbl.off_text, lbl.on_text, cfg.lmb_tweak_without_item, r_lmb_without)
+
+    let order_opts: [str; 2] = [lbl.order_first.clone(), lbl.order_last.clone()]
+    let next_order: u32 = draw_enum_cycle(th, UI_ID_SEARCH_ORDER, lbl.search_order, order_opts, wheel_search_order_id(cfg.wheel_search_order), r_order)
+    cfg.wheel_search_order = wheel_search_order_from_id(next_order.to_i32())
+
+    let dir_opts: [str; 4] = [lbl.dir_normal.clone(), lbl.dir_inverted.clone(), lbl.dir_pos_aware.clone(), lbl.dir_pos_aware_inv.clone()]
+    let next_dir: u32 = draw_enum_cycle(th, UI_ID_SCROLL_DIR, lbl.scroll_dir, dir_opts, wheel_scroll_direction_id(cfg.wheel_scroll_direction), r_dir)
+    cfg.wheel_scroll_direction = wheel_scroll_direction_from_id(next_dir.to_i32())
+
+    let scale_opts: [str; 2] = [lbl.scale_prop.clone(), lbl.scale_one.clone()]
+    let next_scale: u32 = draw_enum_cycle(th, UI_ID_SCROLL_SCALING, lbl.scroll_scaling, scale_opts, scroll_item_scaling_id(cfg.scroll_item_scaling), r_scale)
+    cfg.scroll_item_scaling = scroll_item_scaling_from_id(next_scale.to_i32())
+
+    cfg.debug = draw_bool_cycle(th, UI_ID_DEBUG, lbl.debug, lbl.off_text, lbl.on_text, cfg.debug, r_debug)
+
+    let close_requested: bool = kit_vanilla.mc_button_sdk(th, UI_ID_DONE, lbl.done, true, r_done)
+
+    // Crisp Minecraft tooltip on the currently hovered option button.
+    if marrow.Ui.hit_test(r_rmb) {
+        let lines: [str; 1] = [lbl.rmb_tweak_tip.clone()]
+        kit_vanilla.mc_tooltip_sdk("mousetweaks.tip", lbl.rmb_tweak, lines)
+    } else if marrow.Ui.hit_test(r_lmb_with) {
+        let lines: [str; 1] = [lbl.lmb_with_tip.clone()]
+        kit_vanilla.mc_tooltip_sdk("mousetweaks.tip", lbl.lmb_with, lines)
+    } else if marrow.Ui.hit_test(r_wheel) {
+        let lines: [str; 1] = [lbl.wheel_tweak_tip.clone()]
+        kit_vanilla.mc_tooltip_sdk("mousetweaks.tip", lbl.wheel_tweak, lines)
+    } else if marrow.Ui.hit_test(r_lmb_without) {
+        let lines: [str; 1] = [lbl.lmb_without_tip.clone()]
+        kit_vanilla.mc_tooltip_sdk("mousetweaks.tip", lbl.lmb_without, lines)
+    } else if marrow.Ui.hit_test(r_order) {
+        let lines: [str; 1] = [lbl.search_order_tip.clone()]
+        kit_vanilla.mc_tooltip_sdk("mousetweaks.tip", lbl.search_order, lines)
+    } else if marrow.Ui.hit_test(r_dir) {
+        let lines: [str; 1] = [lbl.scroll_dir_tip.clone()]
+        kit_vanilla.mc_tooltip_sdk("mousetweaks.tip", lbl.scroll_dir, lines)
+    } else if marrow.Ui.hit_test(r_scale) {
+        let lines: [str; 1] = [lbl.scroll_scaling_tip.clone()]
+        kit_vanilla.mc_tooltip_sdk("mousetweaks.tip", lbl.scroll_scaling, lines)
+    } else if marrow.Ui.hit_test(r_debug) {
+        let lines: [str; 1] = [lbl.debug_tip.clone()]
+        kit_vanilla.mc_tooltip_sdk("mousetweaks.tip", lbl.debug, lines)
+    }
+
+    ConfigScreenResult {
+        changed: cfg != before
+        close_requested
+    }
+}

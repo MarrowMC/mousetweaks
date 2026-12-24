@@ -1,0 +1,1931 @@
+namespace mousetweaks
+
+// Pure, deterministic, zero-allocation Mouse Tweaks state machine.
+//
+// Clean-room Blood implementation of upstream Mouse Tweaks 2.32 (Main.java,
+// GuiContainerHandler.java, GuiContainerCreativeHandler.java, and
+// IMTModGuiContainer3Ex). All scratch buffers live in caller-owned
+// `EngineScratch` (stored inside `std.Box<LiveState>`) so every input handler
+// and continuation step runs with `@budget(max_heap_allocs: 0)` and a small
+// stack frame.
+
+/// Maximum container slots handled in a single menu snapshot (matches `marrow.MENU_MAX_SLOTS`).
+pub const MAX_ENGINE_SLOTS: u64 = 512u64
+/// Maximum slot clicks emitted in a single step (matches `marrow.MENU_MAX_PENDING_ACTIONS`).
+pub const MAX_STEP_ACTIONS: u64 = 256u64
+/// Upper bound on items requested from a single scroll event after clamping.
+pub const MAX_SCROLL_ITEMS: i32 = 4096i32
+/// Upper bound on continuation steps for one multi-step wheel or drag operation.
+pub const MAX_PENDING_STEPS: u32 = 128u32
+/// Sentinel slot index indicating no hovered or previously selected slot.
+pub const NO_SLOT: i32 = -1i32
+
+/// `SlotSnapshot.flags` bit: slot belongs to the local player's inventory (`slot.container == player.getInventory()`).
+pub const SLOT_META_PLAYER_INV: u32 = 1u32 << 0u32
+/// `SlotSnapshot.flags` bit: slot and its widget are currently active and visible.
+pub const SLOT_META_ACTIVE: u32 = 1u32 << 1u32
+/// `SlotSnapshot.flags` bit: slot is a fake/preview slot (`Slot.isFake()`).
+pub const SLOT_META_FAKE: u32 = 1u32 << 2u32
+/// `SlotSnapshot.flags` bit: slot behaves as a crafting/machine/trade/combiner result output.
+pub const SLOT_META_RESULT: u32 = 1u32 << 3u32
+/// `SlotSnapshot.flags` bit: slot cannot be interacted with (for example `NonInteractiveResultSlot` in a crafter).
+pub const SLOT_META_NON_INTERACTIVE: u32 = 1u32 << 4u32
+/// `SlotSnapshot.flags` bit: `slot.mayPickup(player)` is currently `true`.
+pub const SLOT_META_MAY_PICKUP: u32 = 1u32 << 5u32
+/// `SlotSnapshot.flags` bit: `slot.mayPlace(carried)` is currently `true` (false when cursor is empty).
+pub const SLOT_META_MAY_PLACE_CARRIED: u32 = 1u32 << 6u32
+/// `SlotSnapshot.flags` bit: `slot.mayPlace(hovered_stack)` is currently `true` (false when no non-empty slot is hovered).
+pub const SLOT_META_MAY_PLACE_HOVERED: u32 = 1u32 << 7u32
+/// `SlotSnapshot.flags` bit: slot is explicitly ignored by Mouse Tweaks (for example ghost/filter or mod-opted-out slots).
+pub const SLOT_META_IGNORED: u32 = 1u32 << 8u32
+/// `SlotSnapshot.flags` bit: slot is the Creative inventory Destroy Item slot.
+pub const SLOT_META_DESTROY_ITEM: u32 = 1u32 << 9u32
+/// `SlotSnapshot.flags` bit: slot belongs to the Creative item picker, search, or saved-hotbar grid.
+pub const SLOT_META_CREATIVE_PICKER: u32 = 1u32 << 10u32
+
+/// Semantic slot section matching Minecraft `26.4.1` `net.minecraft.world.inventory.Slot.Section`.
+@derive(Copy, Eq)
+pub enum SlotSection {
+    /// Armor and offhand equipment slots (`0`).
+    Equipment
+    /// General container storage slots such as chests, barrels, and hoppers (`1`).
+    Container
+    /// Primary crafting, smelting, or workstation input slots (`2`).
+    Input
+    /// Secondary workstation input slots (`3`).
+    SecondInput
+    /// Furnace, blast furnace, smoker, or brewing fuel slots (`4`).
+    Fuel
+    /// Crafting, furnace, merchant, anvil, smithing, grindstone, stonecutter, loom, or cartography output (`5`).
+    Result
+    /// Player main 3x9 inventory slots (`6`).
+    Inventory
+    /// Player 1x9 hotbar slots (`7`).
+    Hotbar
+    /// Creative inventory Destroy Item slot (`8`).
+    DestroyItem
+}
+
+/// Maps a Minecraft `26.4.1` `Slot.Section` ordinal (`0..=8`) to `SlotSection`, defaulting unknown values to `Container`.
+@budget(max_heap_allocs: 0)
+pub fn slot_section_from_u8(v: u8) -> SlotSection {
+    match v {
+        0u8 => .Equipment,
+        1u8 => .Container,
+        2u8 => .Input,
+        3u8 => .SecondInput,
+        4u8 => .Fuel,
+        5u8 => .Result,
+        6u8 => .Inventory,
+        7u8 => .Hotbar,
+        8u8 => .DestroyItem,
+        _ => .Container,
+    }
+}
+
+/// Immutable value snapshot of one item stack with exact component-equality identity.
+@derive(Copy, Eq)
+pub struct StackSnapshot {
+    /// Canonical `xxh64("ns:path", 0)` item identifier hash (`0` when empty).
+    pub item_hash: u64
+    /// Collision-free `ItemStack.isSameItemSameComponents` equivalence class ID (or `meta_id`).
+    pub eq_id: u64
+    /// Stack item count (`0` when empty).
+    pub count: u32
+    /// Effective `ItemStack.getMaxStackSize()` including `DataComponents.MAX_STACK_SIZE` (`0` when empty).
+    pub max_stack: u32
+    /// `true` when the item is a `BundleItem`.
+    pub is_bundle: bool
+}
+
+/// Returns an empty `StackSnapshot`.
+@budget(max_heap_allocs: 0)
+pub fn stack_snapshot_empty() -> StackSnapshot {
+    StackSnapshot {
+        item_hash: 0u64
+        eq_id: 0u64
+        count: 0u32
+        max_stack: 0u32
+        is_bundle: false
+    }
+}
+
+/// Returns `true` when `s` represents an empty item stack.
+@budget(max_heap_allocs: 0)
+pub fn stack_snapshot_is_empty(s: StackSnapshot) -> bool {
+    s.item_hash == 0u64 || s.count == 0u32
+}
+
+/// Returns `true` when two non-empty stacks have the exact same item and components.
+@budget(max_heap_allocs: 0)
+pub fn stacks_same_item_and_components(a: StackSnapshot, b: StackSnapshot) -> bool {
+    !stack_snapshot_is_empty(a)
+        && !stack_snapshot_is_empty(b)
+        && a.item_hash == b.item_hash
+        && a.eq_id == b.eq_id
+}
+
+/// Returns `true` when `a` and `b` can merge; empty stacks are compatible with anything, matching upstream.
+@budget(max_heap_allocs: 0)
+pub fn stacks_compatible(a: StackSnapshot, b: StackSnapshot) -> bool {
+    stack_snapshot_is_empty(a)
+        || stack_snapshot_is_empty(b)
+        || (a.item_hash == b.item_hash && a.eq_id == b.eq_id)
+}
+
+/// Immutable snapshot of one container slot and its live GUI-space geometry and rules.
+@derive(Copy, Eq)
+pub struct SlotSnapshot {
+    /// Menu slot index (`0..slot_count`).
+    pub index: i32
+    /// Left edge in logical GUI pixels.
+    pub x: i32
+    /// Top edge in logical GUI pixels (used for `InventoryPositionAware` scroll direction).
+    pub y: i32
+    /// Width in logical GUI pixels.
+    pub w: i32
+    /// Height in logical GUI pixels.
+    pub h: i32
+    /// Semantic `Slot.Section` category.
+    pub section: SlotSection
+    /// Bitmask of `SLOT_META_*` flags.
+    pub flags: u32
+    /// `slot.getMaxStackSize(slot.getItem())` when occupied, or `slot.getMaxStackSize()` when empty.
+    pub max_stack: u32
+    /// `slot.getMaxStackSize(carried)` when cursor is non-empty, or `0` when empty.
+    pub max_stack_carried: u32
+    /// `slot.getMaxStackSize(hovered)` when a non-empty slot is hovered, or `0` otherwise.
+    pub max_stack_hovered: u32
+    /// Current stack stored in this slot.
+    pub stack: StackSnapshot
+}
+
+/// Returns an empty inactive `SlotSnapshot` for `index`.
+@budget(max_heap_allocs: 0)
+pub fn slot_snapshot_empty(index: i32) -> SlotSnapshot {
+    SlotSnapshot {
+        index
+        x: 0i32
+        y: 0i32
+        w: 16i32
+        h: 16i32
+        section: .Container
+        flags: 0u32
+        max_stack: 64u32
+        max_stack_carried: 0u32
+        max_stack_hovered: 0u32
+        stack: stack_snapshot_empty()
+    }
+}
+
+/// Metadata describing the currently open container screen (vanilla or `MarrowScreen`).
+@derive(Copy, Eq)
+pub struct ScreenMeta {
+    /// `true` when a supported container screen is currently open.
+    pub open: bool
+    /// Monotonic non-zero ID incremented whenever the open `Screen` instance changes (`0` when closed).
+    pub screen_gen: u64
+    /// Open `AbstractContainerMenu.containerId` (or virtual ID for a `MarrowScreen`).
+    pub container_id: i32
+    /// Currently hovered slot index (`0..slot_count`), or `NO_SLOT` (`-1`) when none.
+    pub hovered_slot: i32
+    /// `true` when the open screen is `CreativeModeInventoryScreen`.
+    pub is_creative: bool
+    /// `true` when the open screen is a Marrow mod screen (`MarrowScreen`).
+    pub is_marrow_screen: bool
+    /// `true` when the screen opts out of all Mouse Tweaks behavior (matches `@MouseTweaksIgnore`).
+    pub disable_mouse_tweaks: bool
+    /// `true` when the screen opts out of the wheel tweak only (matches `@MouseTweaksDisableWheelTweak`).
+    pub disable_wheel_tweak: bool
+}
+
+/// Returns a closed `ScreenMeta`.
+@budget(max_heap_allocs: 0)
+pub fn screen_meta_closed() -> ScreenMeta {
+    ScreenMeta {
+        open: false
+        screen_gen: 0u64
+        container_id: 0i32
+        hovered_slot: NO_SLOT
+        is_creative: false
+        is_marrow_screen: false
+        disable_mouse_tweaks: false
+        disable_wheel_tweak: false
+    }
+}
+
+/// One container slot click emitted by `TweakEngine`.
+@derive(Copy, Eq)
+pub struct SlotClick {
+    /// Target menu slot index (`0..slot_count`).
+    pub slot: i32
+    /// Mouse button (`Left` = `0`, `Right` = `1`).
+    pub button: MouseButton
+    /// `true` for `ContainerInput.QUICK_MOVE` (shift-click), `false` for `ContainerInput.PICKUP`.
+    pub shift: bool
+}
+
+/// Returns a zeroed placeholder `SlotClick`.
+@budget(max_heap_allocs: 0)
+pub fn slot_click_empty() -> SlotClick {
+    SlotClick { slot: NO_SLOT, button: .Left, shift: false }
+}
+
+/// Returns the `marrow.MENU_CLICK_*` kind constant for `click`.
+@budget(max_heap_allocs: 0)
+pub fn slot_click_kind(click: SlotClick) -> u32 {
+    if click.shift {
+        marrow.MENU_CLICK_QUICK_MOVE
+    } else {
+        marrow.MENU_CLICK_PICKUP
+    }
+}
+
+/// Outcome returned by each `TweakEngine` event or continuation step.
+///
+/// Emitted `SlotClick` records are stored in `scratch.actions[0..outcome.action_count]`.
+@derive(Copy, Eq)
+pub struct TweakOutcome {
+    /// `true` when the host should cancel/claim the incoming mouse or scroll event.
+    pub handled: bool
+    /// `true` when the host must cancel vanilla RMB quick-crafting before processing `actions`.
+    pub cancel_rmb_quick_craft: bool
+    /// `true` when the host must set `AbstractContainerScreen.skipNextRelease = true`.
+    pub skip_next_release: bool
+    /// `true` when the active screen instance changed during this call.
+    pub screen_changed: bool
+    /// `true` when a new screen opened and the caller should reload config (matching upstream `updateScreen`).
+    pub reload_config: bool
+    /// `true` when the host must execute `actions`, refresh the menu snapshot, and call `engine_step_pending`.
+    pub needs_continue: bool
+    /// Number of valid `SlotClick` entries written into `scratch.actions`.
+    pub action_count: u32
+}
+
+/// Returns an idle `TweakOutcome` with zero actions.
+@budget(max_heap_allocs: 0)
+pub fn tweak_outcome_none() -> TweakOutcome {
+    TweakOutcome {
+        handled: false
+        cancel_rmb_quick_craft: false
+        skip_next_release: false
+        screen_changed: false
+        reload_config: false
+        needs_continue: false
+        action_count: 0u32
+    }
+}
+
+/// Pre-allocated fixed-size scratch workspace for `TweakEngine` (no heap allocations on use).
+pub struct EngineScratch {
+    /// Candidate destination slot indices collected by `find_push_slots`.
+    pub targets: [u16; 512]
+    /// Candidate empty destination slot indices deferred behind partial matching stacks.
+    pub empties: [u16; 512]
+    /// Ordered `SlotClick` output buffer for the most recent engine call.
+    pub actions: [SlotClick; 256]
+    /// Number of valid entries in `actions`.
+    pub action_count: u32
+}
+
+/// Constructs a zeroed `EngineScratch`.
+pub fn engine_scratch_new() -> EngineScratch {
+    EngineScratch {
+        targets: [0u16; 512]
+        empties: [0u16; 512]
+        actions: [slot_click_empty(); 256]
+        action_count: 0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scratch_clear_actions(mut scratch: EngineScratch) {
+    scratch.action_count = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scratch_push_click(mut scratch: EngineScratch, slot: i32, button: MouseButton, shift: bool) -> bool {
+    if slot < 0i32 || scratch.action_count.to_u64() >= MAX_STEP_ACTIONS {
+        return false
+    }
+    let idx: u64 = scratch.action_count.to_u64()
+    scratch.actions[idx] = SlotClick { slot, button, shift }
+    scratch.action_count += 1u32
+    true
+}
+
+/// Pending multi-step operation awaiting a refreshed container snapshot after executing emitted clicks.
+@derive(Copy, Eq)
+pub enum PendingOp {
+    /// No multi-step operation is in flight.
+    Idle
+    /// Follow-up RMB drag click after clicking the original slot (used when carrying a bundle).
+    RmbDragNext {
+        /// Newly entered slot index to evaluate against the refreshed carried stack.
+        pub slot: i32
+    }
+    /// Remaining batches to push out of a crafting output slot with an empty cursor.
+    CraftingPush {
+        /// Crafting output slot index.
+        pub selected: i32
+        /// Remaining batches requested.
+        pub remaining_batches: u32
+        /// Expected output item hash so recipe changes stop cleanly.
+        pub expected_item_hash: u64
+        /// Expected output component equivalence ID.
+        pub expected_eq_id: u64
+    }
+    /// Remaining clicks to pull from a crafting output slot onto a compatible carried stack.
+    CraftingPullToCursor {
+        /// Crafting output slot index.
+        pub selected: i32
+        /// Remaining clicks requested.
+        pub remaining: u32
+        /// Expected output item hash.
+        pub expected_item_hash: u64
+        /// Expected output component equivalence ID.
+        pub expected_eq_id: u64
+    }
+    /// Start (or next pass) of a wheel push from `selected` into the other inventory.
+    PushStart {
+        /// Source slot index.
+        pub selected: i32
+        /// Remaining items requested to push.
+        pub remaining: u32
+        /// Expected source item hash.
+        pub expected_item_hash: u64
+        /// Expected source component equivalence ID.
+        pub expected_eq_id: u64
+    }
+    /// Deposit phase after picking up items from `selected` during a wheel push.
+    PushAfterPickup {
+        /// Source slot index.
+        pub selected: i32
+        /// Whether `selected` belongs to the player inventory.
+        pub selected_in_player_inv: bool
+        /// Remaining items requested before this deposit.
+        pub remaining: u32
+        /// Whether the cursor held an incompatible item before pickup.
+        pub had_item_on_mouse: bool
+        /// Expected picked-up item hash.
+        pub expected_item_hash: u64
+        /// Expected picked-up component equivalence ID.
+        pub expected_eq_id: u64
+        /// Original cursor item hash before pickup (`0` if empty).
+        pub orig_carried_hash: u64
+        /// Original cursor component equivalence ID before pickup.
+        pub orig_carried_eq_id: u64
+    }
+    /// Put-back phase after depositing items during a wheel push.
+    PushAfterDeposit {
+        /// Source slot index.
+        pub selected: i32
+        /// Whether the cursor held an incompatible item before pickup.
+        pub had_item_on_mouse: bool
+        /// Remaining items still requested for a follow-up pass (`0` to stop).
+        pub remaining_after: u32
+        /// Expected source item hash for any follow-up pass.
+        pub expected_item_hash: u64
+        /// Expected source component equivalence ID for any follow-up pass.
+        pub expected_eq_id: u64
+    }
+    /// Start (or next iteration) of a wheel pull into `selected` from the other inventory.
+    PullLoop {
+        /// Destination slot index.
+        pub selected: i32
+        /// Remaining scroll units/items to pull.
+        pub remaining: u32
+        /// Remaining free capacity in `selected`.
+        pub max_to_move: u32
+        /// Expected destination item hash.
+        pub expected_item_hash: u64
+        /// Expected destination component equivalence ID.
+        pub expected_eq_id: u64
+    }
+    /// Deposit phase after picking up items from `target` during a wheel pull.
+    PullAfterPickup {
+        /// Destination slot index.
+        pub selected: i32
+        /// Source slot index in the other inventory.
+        pub target: i32
+        /// Remaining items requested before this deposit.
+        pub remaining: u32
+        /// Remaining free capacity in `selected` before this deposit.
+        pub max_to_move: u32
+        /// Whether the cursor held an incompatible item before pickup.
+        pub had_item_on_mouse: bool
+        /// Expected picked-up item hash.
+        pub expected_item_hash: u64
+        /// Expected picked-up component equivalence ID.
+        pub expected_eq_id: u64
+        /// Original cursor item hash before pickup (`0` if empty).
+        pub orig_carried_hash: u64
+        /// Original cursor component equivalence ID before pickup.
+        pub orig_carried_eq_id: u64
+    }
+    /// Put-back phase after depositing items into `selected` during a wheel pull.
+    PullAfterDeposit {
+        /// Destination slot index.
+        pub selected: i32
+        /// Source slot index in the other inventory.
+        pub target: i32
+        /// Remaining items requested after this deposit.
+        pub remaining: u32
+        /// Remaining free capacity in `selected` after this deposit.
+        pub max_to_move: u32
+        /// Whether the cursor held an incompatible item before pickup.
+        pub had_item_on_mouse: bool
+        /// Expected destination item hash.
+        pub expected_item_hash: u64
+        /// Expected destination component equivalence ID.
+        pub expected_eq_id: u64
+    }
+}
+
+/// Persistent per-session Mouse Tweaks gesture state (never persisted to disk).
+@derive(Copy, Eq)
+pub struct TweakEngine {
+    /// `true` when tracking an open container screen.
+    pub has_screen: bool
+    /// `screen_gen` of the currently tracked screen (`0` when closed).
+    pub open_screen_gen: u64
+    /// `container_id` of the currently tracked screen.
+    pub open_container_id: i32
+    /// `true` when the active screen has a valid, enabled handler.
+    pub handler_active: bool
+    /// `true` when the active screen disables only the wheel tweak.
+    pub disable_wheel_for_container: bool
+    /// Previously hovered slot index during a drag, or `NO_SLOT`.
+    pub old_selected_slot: i32
+    /// Accumulated fractional vertical scroll delta for smooth/high-resolution scrolling.
+    pub accumulated_scroll_delta: f64
+    /// `true` when LMB was pressed with an empty cursor (safe to run LMB drag tweaks).
+    pub can_do_lmb_drag: bool
+    /// `true` when RMB was pressed with a non-empty cursor while `rmb_tweak` is enabled.
+    pub can_do_rmb_drag: bool
+    /// `true` once an active RMB drag has left the originally pressed slot.
+    pub rmb_tweak_left_original_slot: bool
+    /// Active multi-step operation awaiting continuation, or `.Idle`.
+    pub pending: PendingOp
+    /// Number of continuation steps already executed for the active `pending` operation.
+    pub pending_steps: u32
+}
+
+/// Returns a fresh, idle `TweakEngine`.
+@budget(max_heap_allocs: 0)
+pub fn engine_new() -> TweakEngine {
+    TweakEngine {
+        has_screen: false
+        open_screen_gen: 0u64
+        open_container_id: 0i32
+        handler_active: false
+        disable_wheel_for_container: false
+        old_selected_slot: NO_SLOT
+        accumulated_scroll_delta: 0.0f64
+        can_do_lmb_drag: false
+        can_do_rmb_drag: false
+        rmb_tweak_left_original_slot: false
+        pending: .Idle
+        pending_steps: 0u32
+    }
+}
+
+/// Clears all transient screen, drag, scroll-accumulator, and pending-step state.
+@budget(max_heap_allocs: 0)
+pub fn engine_reset(mut eng: TweakEngine) {
+    eng.has_screen = false
+    eng.open_screen_gen = 0u64
+    eng.open_container_id = 0i32
+    eng.handler_active = false
+    eng.disable_wheel_for_container = false
+    eng.old_selected_slot = NO_SLOT
+    eng.accumulated_scroll_delta = 0.0f64
+    eng.can_do_lmb_drag = false
+    eng.can_do_rmb_drag = false
+    eng.rmb_tweak_left_original_slot = false
+    eng.pending = .Idle
+    eng.pending_steps = 0u32
+}
+
+/// Cancels any active drag gesture and pending multi-step operation (for example on `Escape`).
+@budget(max_heap_allocs: 0)
+pub fn engine_cancel_gesture(mut eng: TweakEngine) {
+    eng.old_selected_slot = NO_SLOT
+    eng.can_do_lmb_drag = false
+    eng.can_do_rmb_drag = false
+    eng.rmb_tweak_left_original_slot = false
+    eng.pending = .Idle
+    eng.pending_steps = 0u32
+}
+
+/// Returns `true` when `eng` has a pending continuation step.
+@budget(max_heap_allocs: 0)
+pub fn engine_has_pending(eng: TweakEngine) -> bool {
+    !(eng.pending is .Idle)
+}
+
+/// Returns `true` when `slot` belongs to the local player's inventory.
+@budget(max_heap_allocs: 0)
+pub fn slot_is_player_inv(slot: SlotSnapshot) -> bool {
+    (slot.flags & SLOT_META_PLAYER_INV) != 0u32
+}
+
+/// Returns `true` when `slot` is active.
+@budget(max_heap_allocs: 0)
+pub fn slot_is_active(slot: SlotSnapshot) -> bool {
+    (slot.flags & SLOT_META_ACTIVE) != 0u32
+}
+
+/// Returns `true` when the player may pick up from `slot`.
+@budget(max_heap_allocs: 0)
+pub fn slot_may_pickup(slot: SlotSnapshot) -> bool {
+    (slot.flags & SLOT_META_MAY_PICKUP) != 0u32
+}
+
+/// Returns `true` when the currently carried cursor stack may be placed into `slot`.
+@budget(max_heap_allocs: 0)
+pub fn slot_may_place_carried(slot: SlotSnapshot) -> bool {
+    (slot.flags & SLOT_META_MAY_PLACE_CARRIED) != 0u32
+}
+
+/// Returns `true` when the currently hovered slot's stack may be placed into `slot`.
+@budget(max_heap_allocs: 0)
+pub fn slot_may_place_hovered(slot: SlotSnapshot) -> bool {
+    (slot.flags & SLOT_META_MAY_PLACE_HOVERED) != 0u32
+}
+
+/// Returns `true` when `slot` behaves like a crafting, furnace, merchant, or workstation output slot.
+@budget(max_heap_allocs: 0)
+pub fn slot_is_crafting_output(slot: SlotSnapshot) -> bool {
+    (slot.flags & SLOT_META_RESULT) != 0u32 || slot.section == .Result
+}
+
+/// Returns `true` when Mouse Tweaks must ignore `slot` on `screen`.
+///
+/// Matches `GuiContainerHandler.isIgnored`, `GuiContainerCreativeHandler.isIgnored`
+/// (ignoring every non-player-inventory slot including picker, search, and Destroy Item),
+/// inactive slots, and `NonInteractiveResultSlot` (crafter preview).
+@budget(max_heap_allocs: 0)
+pub fn slot_is_ignored(screen: ScreenMeta, slot: SlotSnapshot) -> bool {
+    if !slot_is_active(slot) {
+        return true
+    }
+    let ignore_mask: u32 = SLOT_META_IGNORED
+        | SLOT_META_NON_INTERACTIVE
+        | SLOT_META_DESTROY_ITEM
+        | SLOT_META_CREATIVE_PICKER
+    if (slot.flags & ignore_mask) != 0u32 || slot.section == .DestroyItem {
+        return true
+    }
+    if screen.is_creative && !slot_is_player_inv(slot) {
+        return true
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_at(slots: [SlotSnapshot], idx: i32) -> Option<SlotSnapshot> {
+    if idx < 0i32 {
+        return .None
+    }
+    let u: u64 = idx.to_u64()
+    if u >= slots.len() || u >= MAX_ENGINE_SLOTS {
+        return .None
+    }
+    .Some(slots[u])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn normalize_hovered(screen: ScreenMeta, slots: [SlotSnapshot]) -> i32 {
+    if screen.hovered_slot < 0i32 {
+        return NO_SLOT
+    }
+    let u: u64 = screen.hovered_slot.to_u64()
+    if u >= slots.len() || u >= MAX_ENGINE_SLOTS {
+        return NO_SLOT
+    }
+    screen.hovered_slot
+}
+
+@budget(max_heap_allocs: 0)
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn effective_slot_max_for_item(slot: SlotSnapshot, candidate: StackSnapshot, use_carried: bool) -> u32 {
+    let hint: u32 = if use_carried { slot.max_stack_carried } else { slot.max_stack_hovered }
+    if hint > 0u32 {
+        return hint
+    }
+    let base: u32 = slot.max_stack
+    if candidate.max_stack > 0u32 {
+        min_u32(base, candidate.max_stack)
+    } else {
+        base
+    }
+}
+
+/// Synchronizes `eng` to `screen`, resetting gesture state on any screen change.
+///
+/// Returns `(screen_changed, reload_config)`.
+@budget(max_heap_allocs: 0)
+pub fn engine_update_screen(mut eng: TweakEngine, screen: ScreenMeta) -> (bool, bool) {
+    let is_open: bool = screen.open && screen.screen_gen != 0u64
+    if !is_open {
+        if !eng.has_screen {
+            return (false, false)
+        }
+        engine_reset(mut eng)
+        return (true, false)
+    }
+    if eng.has_screen
+        && eng.open_screen_gen == screen.screen_gen
+        && eng.open_container_id == screen.container_id
+    {
+        // Keep opt-out flags fresh in case a dynamic screen toggles them.
+        eng.handler_active = !screen.disable_mouse_tweaks
+        eng.disable_wheel_for_container = screen.disable_wheel_tweak
+        if !eng.handler_active {
+            engine_cancel_gesture(mut eng)
+        }
+        return (false, false)
+    }
+    engine_reset(mut eng)
+    eng.has_screen = true
+    eng.open_screen_gen = screen.screen_gen
+    eng.open_container_id = screen.container_id
+    eng.handler_active = !screen.disable_mouse_tweaks
+    eng.disable_wheel_for_container = screen.disable_wheel_tweak
+    (true, true)
+}
+
+/// Returns `true` when more slots of the opposite inventory lie strictly above `selected` (`slot.y < selected.y`).
+///
+/// Matches upstream `Main.otherInventoryIsAbove`.
+@budget(max_heap_allocs: 0)
+pub fn other_inventory_is_above(selected: SlotSnapshot, slots: [SlotSnapshot]) -> bool {
+    let selected_in_player: bool = slot_is_player_inv(selected)
+    let above: u32 = 0u32
+    let below: u32 = 0u32
+    let n: u64 = if slots.len() < MAX_ENGINE_SLOTS { slots.len() } else { MAX_ENGINE_SLOTS }
+    let i: u64 = 0u64
+    while i < n {
+        let s: SlotSnapshot = slots[i]
+        if slot_is_player_inv(s) != selected_in_player {
+            if s.y < selected.y {
+                above += 1u32
+            } else {
+                below += 1u32
+            }
+        }
+        i += 1u64
+    }
+    above > below
+}
+
+/// Finds the first applicable slot in the opposite inventory to pull matching items from,
+/// honoring `order` (`FirstToLast` or `LastToFirst`), or returns `NO_SLOT`.
+@budget(max_heap_allocs: 0)
+pub fn find_pull_slot(
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    selected: SlotSnapshot,
+    order: WheelSearchOrder,
+) -> i32 {
+    let n: u64 = if slots.len() < MAX_ENGINE_SLOTS { slots.len() } else { MAX_ENGINE_SLOTS }
+    if n == 0u64 || stack_snapshot_is_empty(selected.stack) {
+        return NO_SLOT
+    }
+    let find_in_player: bool = !slot_is_player_inv(selected)
+    let step: u64 = 0u64
+    while step < n {
+        let i: u64 = match order {
+            .FirstToLast => step,
+            .LastToFirst => n - 1u64 - step,
+        }
+        step += 1u64
+        let s: SlotSnapshot = slots[i]
+        if slot_is_ignored(screen, s) {
+            continue
+        }
+        if slot_is_player_inv(s) != find_in_player {
+            continue
+        }
+        if stack_snapshot_is_empty(s.stack) || !slot_may_pickup(s) {
+            continue
+        }
+        if !stacks_compatible(selected.stack, s.stack) {
+            continue
+        }
+        return i.to_i32()
+    }
+    NO_SLOT
+}
+
+/// Collects destination slot indices in `scratch.targets[0..count]` to push `item_count` units
+/// of `source_stack` into the opposite inventory (partial compatible stacks first, then empty
+/// slots that accept `source_stack`).
+///
+/// Returns `(ok, count)`. When `must_distribute_all` is `true` and fewer than `item_count`
+/// items fit, returns `(false, 0)`.
+@budget(max_heap_allocs: 0)
+pub fn find_push_slots(
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    source_in_player_inv: bool,
+    source_stack: StackSnapshot,
+    use_carried_flags: bool,
+    item_count: u32,
+    must_distribute_all: bool,
+    mut scratch: EngineScratch,
+) -> (bool, u32) {
+    if item_count == 0u32 || stack_snapshot_is_empty(source_stack) {
+        return (!must_distribute_all || item_count == 0u32, 0u32)
+    }
+    let n: u64 = if slots.len() < MAX_ENGINE_SLOTS { slots.len() } else { MAX_ENGINE_SLOTS }
+    let find_in_player: bool = !source_in_player_inv
+    let rem: u32 = item_count
+    let target_n: u32 = 0u32
+    let empty_n: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < n && rem > 0u32 {
+        let s: SlotSnapshot = slots[i]
+        i += 1u64
+        if slot_is_ignored(screen, s) {
+            continue
+        }
+        if slot_is_player_inv(s) != find_in_player {
+            continue
+        }
+        if slot_is_crafting_output(s) {
+            continue
+        }
+        let may_place: bool = if use_carried_flags {
+            slot_may_place_carried(s)
+        } else {
+            slot_may_place_hovered(s)
+        }
+        if stack_snapshot_is_empty(s.stack) {
+            if may_place && effective_slot_max_for_item(s, source_stack, use_carried_flags) > 0u32 {
+                if empty_n.to_u64() < MAX_ENGINE_SLOTS {
+                    scratch.empties[empty_n.to_u64()] = (i - 1u64).to_u16()
+                    empty_n += 1u32
+                }
+            }
+        } else if may_place && stacks_compatible(source_stack, s.stack) {
+            let cap: u32 = effective_slot_max_for_item(s, source_stack, use_carried_flags)
+            if s.stack.count < cap && target_n.to_u64() < MAX_ENGINE_SLOTS {
+                let room: u32 = cap - s.stack.count
+                scratch.targets[target_n.to_u64()] = (i - 1u64).to_u16()
+                target_n += 1u32
+                rem -= min_u32(rem, room)
+            }
+        }
+    }
+
+    let ei: u32 = 0u32
+    while ei < empty_n && rem > 0u32 {
+        let slot_idx: u16 = scratch.empties[ei.to_u64()]
+        ei += 1u32
+        let s: SlotSnapshot = slots[slot_idx.to_u64()]
+        let cap: u32 = effective_slot_max_for_item(s, source_stack, use_carried_flags)
+        if cap > 0u32 && target_n.to_u64() < MAX_ENGINE_SLOTS {
+            scratch.targets[target_n.to_u64()] = slot_idx
+            target_n += 1u32
+            rem -= min_u32(rem, cap)
+        }
+    }
+
+    if must_distribute_all && rem > 0u32 {
+        return (false, 0u32)
+    }
+    (true, target_n)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rmb_tweak_can_click(screen: ScreenMeta, slot: SlotSnapshot, carried: StackSnapshot) -> bool {
+    if stack_snapshot_is_empty(carried) {
+        return false
+    }
+    if slot_is_ignored(screen, slot) || slot_is_crafting_output(slot) {
+        return false
+    }
+    // Upstream skips compatibility and max-stack checks for bundles.
+    if carried.is_bundle {
+        return true
+    }
+    if !slot_may_place_carried(slot) {
+        return false
+    }
+    if !stacks_compatible(slot.stack, carried) {
+        return false
+    }
+    let cap: u32 = effective_slot_max_for_item(slot, carried, true)
+    slot.stack.count < cap
+}
+
+/// Handles a pre-vanilla mouse button press on `screen`.
+///
+/// Mirrors upstream `Main.onMouseClicked`: records `old_selected_slot` and arms LMB/RMB drag
+/// without cancelling the initial click so normal single clicks stay handled by vanilla.
+@budget(max_heap_allocs: 0)
+pub fn engine_on_mouse_clicked(
+    mut eng: TweakEngine,
+    cfg: Config,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    button: MouseButton,
+    mut scratch: EngineScratch,
+) -> TweakOutcome {
+    scratch_clear_actions(mut scratch)
+    let (changed, reload): (bool, bool) = engine_update_screen(mut eng, screen)
+    let out: TweakOutcome = TweakOutcome {
+        screen_changed: changed
+        reload_config: reload
+        ..tweak_outcome_none()
+    }
+    if !eng.handler_active {
+        return out
+    }
+    // Any new click terminates an unfinished pending wheel step.
+    eng.pending = .Idle
+    eng.pending_steps = 0u32
+    eng.old_selected_slot = normalize_hovered(screen, slots)
+
+    match button {
+        .Left => {
+            // Only arm LMB drag when the cursor is empty so vanilla LMB even-split drag is untouched.
+            if stack_snapshot_is_empty(carried) {
+                eng.can_do_lmb_drag = true
+            } else {
+                eng.can_do_lmb_drag = false
+            }
+        },
+        .Right => {
+            if !stack_snapshot_is_empty(carried) && cfg.rmb_tweak {
+                eng.can_do_rmb_drag = true
+                eng.rmb_tweak_left_original_slot = false
+            } else {
+                eng.can_do_rmb_drag = false
+                eng.rmb_tweak_left_original_slot = false
+            }
+        },
+    }
+    out
+}
+
+/// Handles a pre-vanilla mouse button release on `screen`, clearing the matching drag flag.
+@budget(max_heap_allocs: 0)
+pub fn engine_on_mouse_released(
+    mut eng: TweakEngine,
+    screen: ScreenMeta,
+    button: MouseButton,
+    mut scratch: EngineScratch,
+) -> TweakOutcome {
+    scratch_clear_actions(mut scratch)
+    let (changed, reload): (bool, bool) = engine_update_screen(mut eng, screen)
+    let out: TweakOutcome = TweakOutcome {
+        screen_changed: changed
+        reload_config: reload
+        ..tweak_outcome_none()
+    }
+    if !eng.handler_active {
+        return out
+    }
+    match button {
+        .Left => {
+            eng.can_do_lmb_drag = false
+        },
+        .Right => {
+            eng.can_do_rmb_drag = false
+            eng.rmb_tweak_left_original_slot = false
+        },
+    }
+    out
+}
+
+/// Handles a pre-vanilla mouse drag event on `screen` while `button` is held.
+@budget(max_heap_allocs: 0)
+pub fn engine_on_mouse_drag(
+    mut eng: TweakEngine,
+    cfg: Config,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    button: MouseButton,
+    shift_down: bool,
+    mut scratch: EngineScratch,
+) -> TweakOutcome {
+    scratch_clear_actions(mut scratch)
+    let (changed, reload): (bool, bool) = engine_update_screen(mut eng, screen)
+    let out: TweakOutcome = TweakOutcome {
+        screen_changed: changed
+        reload_config: reload
+        ..tweak_outcome_none()
+    }
+    if !eng.handler_active {
+        return out
+    }
+
+    let selected_idx: i32 = normalize_hovered(screen, slots)
+    if selected_idx == eng.old_selected_slot {
+        return out
+    }
+
+    let prev_idx: i32 = eng.old_selected_slot
+    let eff_carried: StackSnapshot = carried
+    let clicked_orig_bundle: bool = false
+
+    // When leaving the original slot for the first time during an RMB drag,
+    // cancel vanilla RMB quick-crafting and place one item into the original slot.
+    if eng.can_do_rmb_drag && button == .Right && !eng.rmb_tweak_left_original_slot {
+        eng.rmb_tweak_left_original_slot = true
+        out.cancel_rmb_quick_craft = true
+        out.skip_next_release = true
+        if slot_at(slots, prev_idx) is .Some(prev_slot) {
+            if rmb_tweak_can_click(screen, prev_slot, eff_carried) {
+                if scratch_push_click(mut scratch, prev_slot.index, .Right, false) {
+                    if eff_carried.is_bundle {
+                        clicked_orig_bundle = true
+                    } else if eff_carried.count > 1u32 {
+                        eff_carried.count -= 1u32
+                    } else {
+                        // Cursor is now empty; do not right-click the next slot and pick up half of it.
+                        eff_carried = stack_snapshot_empty()
+                    }
+                }
+            }
+        }
+    }
+
+    eng.old_selected_slot = selected_idx
+
+    let .Some(selected) = slot_at(slots, selected_idx) else {
+        out.action_count = scratch.action_count
+        return out
+    }
+    if slot_is_ignored(screen, selected) {
+        out.action_count = scratch.action_count
+        return out
+    }
+
+    match button {
+        .Left => {
+            if !eng.can_do_lmb_drag || stack_snapshot_is_empty(selected.stack) {
+                out.action_count = scratch.action_count
+                return out
+            }
+            if stack_snapshot_is_empty(eff_carried) {
+                // Shift+LMB drag without item.
+                if cfg.lmb_tweak_without_item && shift_down && slot_may_pickup(selected) {
+                    let _: bool = scratch_push_click(mut scratch, selected.index, .Left, true)
+                }
+            } else {
+                // (Shift+)LMB drag with item.
+                if !cfg.lmb_tweak_with_item || !stacks_compatible(selected.stack, eff_carried) {
+                    out.action_count = scratch.action_count
+                    return out
+                }
+                if !slot_may_pickup(selected) {
+                    out.action_count = scratch.action_count
+                    return out
+                }
+                if shift_down {
+                    let _: bool = scratch_push_click(mut scratch, selected.index, .Left, true)
+                } else {
+                    // Only merge when the full slot stack fits onto the cursor (overflow-safe).
+                    if eff_carried.count >= eff_carried.max_stack {
+                        out.action_count = scratch.action_count
+                        return out
+                    }
+                    if selected.stack.count > eff_carried.max_stack - eff_carried.count {
+                        out.action_count = scratch.action_count
+                        return out
+                    }
+                    if slot_is_crafting_output(selected) {
+                        // Crafting output adds directly to the cursor on the first left-click.
+                        let _: bool = scratch_push_click(mut scratch, selected.index, .Left, false)
+                    } else {
+                        // Guard against capped slots (for example max_stack == 1) and non-insertable slots.
+                        let slot_cap: u32 = effective_slot_max_for_item(selected, eff_carried, true)
+                        if !slot_may_place_carried(selected)
+                            || selected.stack.count >= slot_cap
+                            || eff_carried.count > slot_cap - selected.stack.count
+                        {
+                            out.action_count = scratch.action_count
+                            return out
+                        }
+                        let _: bool = scratch_push_click(mut scratch, selected.index, .Left, false)
+                        let _: bool = scratch_push_click(mut scratch, selected.index, .Left, false)
+                    }
+                }
+            }
+        },
+        .Right => {
+            if eng.can_do_rmb_drag && cfg.rmb_tweak {
+                if clicked_orig_bundle {
+                    // Re-evaluate against the refreshed carried stack in case the bundle swapped.
+                    eng.pending = .RmbDragNext { slot: selected_idx }
+                    eng.pending_steps = 0u32
+                    out.needs_continue = true
+                } else if rmb_tweak_can_click(screen, selected, eff_carried) {
+                    let _: bool = scratch_push_click(mut scratch, selected.index, .Right, false)
+                }
+            }
+        },
+    }
+
+    out.action_count = scratch.action_count
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trunc_scroll_delta(mut eng: TweakEngine, scaling: ScrollItemScaling, scroll_delta: f64) -> i32 {
+    if !std.f64.is_finite(scroll_delta) {
+        return 0i32
+    }
+    let scaled: f64 = scroll_item_scaling_apply(scaling, scroll_delta)
+    if !std.f64.is_finite(scaled) || scaled == 0.0f64 {
+        return 0i32
+    }
+    if eng.accumulated_scroll_delta != 0.0f64
+        && f64_signum_finite(scaled) != f64_signum_finite(eng.accumulated_scroll_delta)
+    {
+        eng.accumulated_scroll_delta = 0.0f64
+    }
+    let lim: f64 = MAX_SCROLL_ITEMS.to_f64()
+    if scaled >= lim {
+        eng.accumulated_scroll_delta = 0.0f64
+        return MAX_SCROLL_ITEMS
+    }
+    if scaled <= 0.0f64 - lim {
+        eng.accumulated_scroll_delta = 0.0f64
+        return 0i32 - MAX_SCROLL_ITEMS
+    }
+    let sum: f64 = eng.accumulated_scroll_delta + scaled
+    if !std.f64.is_finite(sum) {
+        eng.accumulated_scroll_delta = 0.0f64
+        return 0i32
+    }
+    if sum >= lim {
+        eng.accumulated_scroll_delta = 0.0f64
+        return MAX_SCROLL_ITEMS
+    }
+    if sum <= 0.0f64 - lim {
+        eng.accumulated_scroll_delta = 0.0f64
+        return 0i32 - MAX_SCROLL_ITEMS
+    }
+    let delta: i32 = if sum >= 0.0f64 {
+        std.f64.floor(sum).to_i32()
+    } else {
+        0i32 - std.f64.floor(0.0f64 - sum).to_i32()
+    }
+    eng.accumulated_scroll_delta = sum - delta.to_f64()
+    delta
+}
+
+/// Computes whether a non-zero integer `delta` pushes items out of `selected` (`true`) or pulls into it (`false`).
+@budget(max_heap_allocs: 0)
+pub fn resolve_scroll_push(
+    delta: i32,
+    dir: WheelScrollDirection,
+    selected: SlotSnapshot,
+    slots: [SlotSnapshot],
+) -> bool {
+    let push: bool = delta < 0i32
+    if wheel_scroll_direction_is_position_aware(dir) && other_inventory_is_above(selected, slots) {
+        push = !push
+    }
+    if wheel_scroll_direction_is_inverted(dir) {
+        push = !push
+    }
+    push
+}
+
+/// Handles a post-vanilla mouse scroll event on `screen`.
+///
+/// Pass `consumed_by_screen = true` when vanilla `Screen.mouseScrolled` (for example the Creative
+/// item grid, a bundle's `BundleMouseActions`, or a scrollable widget) already consumed the event.
+/// When `outcome.needs_continue` is `true`, execute `scratch.actions[0..outcome.action_count]`,
+/// refresh the container snapshot, and call `engine_step_pending` until it returns `false`.
+@budget(max_heap_allocs: 0)
+pub fn engine_on_mouse_scrolled(
+    mut eng: TweakEngine,
+    cfg: Config,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    scroll_delta: f64,
+    consumed_by_screen: bool,
+    mut scratch: EngineScratch,
+) -> TweakOutcome {
+    scratch_clear_actions(mut scratch)
+    let (changed, reload): (bool, bool) = engine_update_screen(mut eng, screen)
+    let out: TweakOutcome = TweakOutcome {
+        screen_changed: changed
+        reload_config: reload
+        ..tweak_outcome_none()
+    }
+    if consumed_by_screen || !eng.handler_active || eng.disable_wheel_for_container || !cfg.wheel_tweak {
+        return out
+    }
+
+    let selected_idx: i32 = normalize_hovered(screen, slots)
+    let .Some(selected) = slot_at(slots, selected_idx) else {
+        return out
+    }
+    if slot_is_ignored(screen, selected) {
+        return out
+    }
+
+    // Above a valid non-ignored slot, always claim the scroll so running out of items
+    // does not suddenly pass scrolling through to another handler.
+    out.handled = true
+
+    if !std.f64.is_finite(scroll_delta) {
+        return out
+    }
+    let delta: i32 = trunc_scroll_delta(mut eng, cfg.scroll_item_scaling, scroll_delta)
+    if delta == 0i32 {
+        return out
+    }
+
+    let num_to_move: u32 = if delta < 0i32 { (0i32 - delta).to_u32() } else { delta.to_u32() }
+    let push_items: bool = resolve_scroll_push(delta, cfg.wheel_scroll_direction, selected, slots)
+
+    if stack_snapshot_is_empty(selected.stack) {
+        return out
+    }
+
+    // Reset any stale pending op before starting a new scroll gesture.
+    eng.pending = .Idle
+    eng.pending_steps = 0u32
+
+    if slot_is_crafting_output(selected) {
+        if !stacks_compatible(selected.stack, carried) || !slot_may_pickup(selected) {
+            return out
+        }
+        if stack_snapshot_is_empty(carried) {
+            if !push_items {
+                return out
+            }
+            eng.pending = .CraftingPush {
+                selected: selected_idx
+                remaining_batches: num_to_move
+                expected_item_hash: selected.stack.item_hash
+                expected_eq_id: selected.stack.eq_id
+            }
+        } else {
+            eng.pending = .CraftingPullToCursor {
+                selected: selected_idx
+                remaining: num_to_move
+                expected_item_hash: selected.stack.item_hash
+                expected_eq_id: selected.stack.eq_id
+            }
+        }
+        let step_out: TweakOutcome = engine_step_pending(mut eng, cfg, screen, slots, carried, mut scratch)
+        out.needs_continue = step_out.needs_continue
+        out.action_count = step_out.action_count
+        return out
+    }
+
+    // Cannot interact cleanly with a slot while holding a compatible stack on the cursor.
+    if !stack_snapshot_is_empty(carried) && stacks_compatible(selected.stack, carried) {
+        return out
+    }
+
+    if push_items {
+        if !slot_may_pickup(selected) {
+            return out
+        }
+        if !stack_snapshot_is_empty(carried) && !slot_may_place_carried(selected) {
+            return out
+        }
+        let want: u32 = min_u32(num_to_move, selected.stack.count)
+        if want == 0u32 {
+            return out
+        }
+        eng.pending = .PushStart {
+            selected: selected_idx
+            remaining: want
+            expected_item_hash: selected.stack.item_hash
+            expected_eq_id: selected.stack.eq_id
+        }
+    } else {
+        let cap: u32 = selected.max_stack
+        if selected.stack.count >= cap {
+            return out
+        }
+        let max_to_move: u32 = cap - selected.stack.count
+        let want: u32 = min_u32(num_to_move, max_to_move)
+        if want == 0u32 {
+            return out
+        }
+        eng.pending = .PullLoop {
+            selected: selected_idx
+            remaining: want
+            max_to_move
+            expected_item_hash: selected.stack.item_hash
+            expected_eq_id: selected.stack.eq_id
+        }
+    }
+
+    let step_out: TweakOutcome = engine_step_pending(mut eng, cfg, screen, slots, carried, mut scratch)
+    out.needs_continue = step_out.needs_continue
+    out.action_count = step_out.action_count
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_crafting_push(
+    mut eng: TweakEngine,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    selected_idx: i32,
+    remaining_batches: u32,
+    expected_item_hash: u64,
+    expected_eq_id: u64,
+    mut scratch: EngineScratch,
+) -> bool {
+    eng.pending = .Idle
+    if remaining_batches == 0u32 || !stack_snapshot_is_empty(carried) {
+        return false
+    }
+    if normalize_hovered(screen, slots) != selected_idx {
+        return false
+    }
+    let .Some(selected) = slot_at(slots, selected_idx) else {
+        return false
+    }
+    if slot_is_ignored(screen, selected)
+        || !slot_is_crafting_output(selected)
+        || !slot_may_pickup(selected)
+        || stack_snapshot_is_empty(selected.stack)
+        || selected.stack.item_hash != expected_item_hash
+        || selected.stack.eq_id != expected_eq_id
+    {
+        return false
+    }
+    let batch: u32 = selected.stack.count
+    let (ok, target_n): (bool, u32) = find_push_slots(
+        screen,
+        slots,
+        slot_is_player_inv(selected),
+        selected.stack,
+        false,
+        batch,
+        true,
+        mut scratch,
+    )
+    if !ok || target_n == 0u32 {
+        return false
+    }
+    // Verify the entire batch fits inside MAX_STEP_ACTIONS before clicking the output slot.
+    let needed_clicks: u64 = 1u64
+    let rem_check: u32 = batch
+    let ci: u32 = 0u32
+    while ci < target_n {
+        if ci + 1u32 == target_n {
+            needed_clicks += 1u64
+        } else {
+            let s: SlotSnapshot = slots[scratch.targets[ci.to_u64()].to_u64()]
+            let cap: u32 = effective_slot_max_for_item(s, selected.stack, false)
+            let room: u32 = if cap > s.stack.count { cap - s.stack.count } else { 0u32 }
+            let take: u32 = min_u32(room, rem_check)
+            needed_clicks += take.to_u64()
+            rem_check -= take
+        }
+        ci += 1u32
+    }
+    if needed_clicks > MAX_STEP_ACTIONS {
+        return false
+    }
+
+    let _: bool = scratch_push_click(mut scratch, selected.index, .Left, false)
+    let rem: u32 = batch
+    let ti: u32 = 0u32
+    while ti < target_n {
+        let s: SlotSnapshot = slots[scratch.targets[ti.to_u64()].to_u64()]
+        if ti + 1u32 == target_n {
+            let _: bool = scratch_push_click(mut scratch, s.index, .Left, false)
+        } else {
+            let cap: u32 = effective_slot_max_for_item(s, selected.stack, false)
+            let room: u32 = if cap > s.stack.count { cap - s.stack.count } else { 0u32 }
+            let clicks: u32 = min_u32(room, rem)
+            rem -= clicks
+            let k: u32 = 0u32
+            while k < clicks {
+                let _: bool = scratch_push_click(mut scratch, s.index, .Right, false)
+                k += 1u32
+            }
+        }
+        ti += 1u32
+    }
+
+    if remaining_batches > 1u32 {
+        eng.pending = .CraftingPush {
+            selected: selected_idx
+            remaining_batches: remaining_batches - 1u32
+            expected_item_hash
+            expected_eq_id
+        }
+        return true
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_crafting_pull_to_cursor(
+    mut eng: TweakEngine,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    selected_idx: i32,
+    remaining: u32,
+    expected_item_hash: u64,
+    expected_eq_id: u64,
+    mut scratch: EngineScratch,
+) -> bool {
+    eng.pending = .Idle
+    if remaining == 0u32 || stack_snapshot_is_empty(carried) {
+        return false
+    }
+    let .Some(selected) = slot_at(slots, selected_idx) else {
+        return false
+    }
+    if slot_is_ignored(screen, selected)
+        || !slot_is_crafting_output(selected)
+        || !slot_may_pickup(selected)
+        || stack_snapshot_is_empty(selected.stack)
+        || selected.stack.item_hash != expected_item_hash
+        || selected.stack.eq_id != expected_eq_id
+        || !stacks_compatible(selected.stack, carried)
+    {
+        return false
+    }
+    if carried.count >= carried.max_stack || selected.stack.count > carried.max_stack - carried.count {
+        return false
+    }
+    if !scratch_push_click(mut scratch, selected.index, .Left, false) {
+        return false
+    }
+    if remaining > 1u32 {
+        eng.pending = .CraftingPullToCursor {
+            selected: selected_idx
+            remaining: remaining - 1u32
+            expected_item_hash
+            expected_eq_id
+        }
+        return true
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_push_start(
+    mut eng: TweakEngine,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    selected_idx: i32,
+    remaining: u32,
+    expected_item_hash: u64,
+    expected_eq_id: u64,
+    mut scratch: EngineScratch,
+) -> bool {
+    eng.pending = .Idle
+    if remaining == 0u32 || normalize_hovered(screen, slots) != selected_idx {
+        return false
+    }
+    let .Some(selected) = slot_at(slots, selected_idx) else {
+        return false
+    }
+    if slot_is_ignored(screen, selected)
+        || slot_is_crafting_output(selected)
+        || !slot_may_pickup(selected)
+        || stack_snapshot_is_empty(selected.stack)
+        || selected.stack.item_hash != expected_item_hash
+        || selected.stack.eq_id != expected_eq_id
+    {
+        return false
+    }
+    let had_item: bool = !stack_snapshot_is_empty(carried)
+    if had_item && (stacks_compatible(selected.stack, carried) || !slot_may_place_carried(selected)) {
+        return false
+    }
+    let want: u32 = min_u32(remaining, selected.stack.count)
+    let sel_in_player: bool = slot_is_player_inv(selected)
+    let (_ok, target_n): (bool, u32) = find_push_slots(
+        screen,
+        slots,
+        sel_in_player,
+        selected.stack,
+        false,
+        want,
+        false,
+        mut scratch,
+    )
+    if target_n == 0u32 {
+        return false
+    }
+    // Prefer RMB pickup to preserve furnace smelting progress and swap cleanly with bundles.
+    // Use LMB only when the cursor is empty and we want the entire stack (also keeps single bundles intact).
+    let pickup_btn: MouseButton = if !had_item && selected.stack.count <= want {
+        .Left
+    } else {
+        .Right
+    }
+    if !scratch_push_click(mut scratch, selected.index, pickup_btn, false) {
+        return false
+    }
+    eng.pending = .PushAfterPickup {
+        selected: selected_idx
+        selected_in_player_inv: sel_in_player
+        remaining: want
+        had_item_on_mouse: had_item
+        expected_item_hash
+        expected_eq_id
+        orig_carried_hash: if had_item { carried.item_hash } else { 0u64 }
+        orig_carried_eq_id: if had_item { carried.eq_id } else { 0u64 }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_push_after_pickup(
+    mut eng: TweakEngine,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    selected_idx: i32,
+    selected_in_player_inv: bool,
+    remaining: u32,
+    had_item_on_mouse: bool,
+    expected_item_hash: u64,
+    expected_eq_id: u64,
+    orig_carried_hash: u64,
+    orig_carried_eq_id: u64,
+    mut scratch: EngineScratch,
+) -> bool {
+    eng.pending = .Idle
+    if stack_snapshot_is_empty(carried) {
+        return false
+    }
+    // If pickup did not yield the expected stack (for example rejected swap), abort without depositing.
+    if carried.item_hash != expected_item_hash || carried.eq_id != expected_eq_id {
+        let unchanged_orig: bool = had_item_on_mouse
+            && carried.item_hash == orig_carried_hash
+            && carried.eq_id == orig_carried_eq_id
+        if !unchanged_orig {
+            if slot_at(slots, selected_idx) is .Some(sel) {
+                let put_btn: MouseButton = if had_item_on_mouse { .Right } else { .Left }
+                let _: bool = scratch_push_click(mut scratch, sel.index, put_btn, false)
+            }
+        }
+        return false
+    }
+
+    let picked: u32 = carried.count
+    let budget: u32 = MAX_STEP_ACTIONS.to_u32()
+    let to_move: u32 = min_u32(min_u32(remaining, picked), budget)
+    let (_ok, target_n): (bool, u32) = find_push_slots(
+        screen,
+        slots,
+        selected_in_player_inv,
+        carried,
+        true,
+        to_move,
+        false,
+        mut scratch,
+    )
+
+    let left_to_deposit: u32 = to_move
+    let moved: u32 = 0u32
+    let ti: u32 = 0u32
+    while ti < target_n && left_to_deposit > 0u32 {
+        let s: SlotSnapshot = slots[scratch.targets[ti.to_u64()].to_u64()]
+        ti += 1u32
+        let cap: u32 = effective_slot_max_for_item(s, carried, true)
+        if s.stack.count >= cap {
+            continue
+        }
+        let room: u32 = cap - s.stack.count
+        let clicks: u32 = min_u32(room, left_to_deposit)
+        // In 26.4.1, RMB with a non-empty bundle on an empty slot extracts an inner stack;
+        // use LMB when placing a single bundle into an empty slot so the bundle itself moves.
+        let dep_btn: MouseButton = if carried.is_bundle && stack_snapshot_is_empty(s.stack) && carried.count == 1u32 {
+            .Left
+        } else {
+            .Right
+        }
+        let k: u32 = 0u32
+        while k < clicks {
+            if !scratch_push_click(mut scratch, s.index, dep_btn, false) {
+                break
+            }
+            moved += 1u32
+            left_to_deposit -= 1u32
+            k += 1u32
+        }
+    }
+
+    // If RMB halved the stack and we still have requested items left (with empty original cursor),
+    // schedule another pass once leftovers are returned (only when this pass actually made progress
+    // and was not limited by destination space).
+    let remaining_after: u32 = if !had_item_on_mouse && moved > 0u32 && moved == to_move && remaining > moved {
+        remaining - moved
+    } else {
+        0u32
+    }
+
+    eng.pending = .PushAfterDeposit {
+        selected: selected_idx
+        had_item_on_mouse
+        remaining_after
+        expected_item_hash
+        expected_eq_id
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_push_after_deposit(
+    mut eng: TweakEngine,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    selected_idx: i32,
+    had_item_on_mouse: bool,
+    remaining_after: u32,
+    expected_item_hash: u64,
+    expected_eq_id: u64,
+    mut scratch: EngineScratch,
+) -> bool {
+    eng.pending = .Idle
+    let has_leftover: bool = !stack_snapshot_is_empty(carried)
+    if had_item_on_mouse || has_leftover {
+        if slot_at(slots, selected_idx) is .Some(sel) {
+            let put_btn: MouseButton = if had_item_on_mouse && has_leftover { .Right } else { .Left }
+            let _: bool = scratch_push_click(mut scratch, sel.index, put_btn, false)
+        }
+    }
+    if remaining_after > 0u32 && !had_item_on_mouse {
+        eng.pending = .PushStart {
+            selected: selected_idx
+            remaining: remaining_after
+            expected_item_hash
+            expected_eq_id
+        }
+        return true
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_pull_loop(
+    mut eng: TweakEngine,
+    cfg: Config,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    selected_idx: i32,
+    remaining: u32,
+    max_to_move: u32,
+    expected_item_hash: u64,
+    expected_eq_id: u64,
+    mut scratch: EngineScratch,
+) -> bool {
+    eng.pending = .Idle
+    if remaining == 0u32 || max_to_move == 0u32 {
+        return false
+    }
+    let .Some(selected) = slot_at(slots, selected_idx) else {
+        return false
+    }
+    if slot_is_ignored(screen, selected)
+        || slot_is_crafting_output(selected)
+        || stack_snapshot_is_empty(selected.stack)
+        || selected.stack.item_hash != expected_item_hash
+        || selected.stack.eq_id != expected_eq_id
+    {
+        return false
+    }
+    if selected.stack.count >= selected.max_stack {
+        return false
+    }
+    let live_room: u32 = selected.max_stack - selected.stack.count
+    let eff_max: u32 = min_u32(max_to_move, live_room)
+    let eff_rem: u32 = min_u32(remaining, eff_max)
+    if eff_rem == 0u32 {
+        return false
+    }
+    let had_item: bool = !stack_snapshot_is_empty(carried)
+    if had_item && stacks_compatible(selected.stack, carried) {
+        return false
+    }
+
+    let target_idx: i32 = find_pull_slot(screen, slots, selected, cfg.wheel_search_order)
+    let .Some(target) = slot_at(slots, target_idx) else {
+        return false
+    }
+
+    if slot_is_crafting_output(target) {
+        // One wheel tick pulls one crafting batch, and only if the whole batch fits.
+        let batch: u32 = target.stack.count
+        if batch == 0u32 || eff_max < batch {
+            return false
+        }
+        if had_item && !slot_may_place_carried(selected) {
+            return false
+        }
+        if !slot_may_pickup(selected) {
+            return false
+        }
+        // Use RMB when swapping with a bundle on the cursor so items are not inserted into the bundle.
+        let swap_btn: MouseButton = if had_item && carried.is_bundle { .Right } else { .Left }
+        let _: bool = scratch_push_click(mut scratch, selected.index, swap_btn, false)
+        let _: bool = scratch_push_click(mut scratch, target.index, .Left, false)
+        let _: bool = scratch_push_click(mut scratch, selected.index, swap_btn, false)
+        let next_max: u32 = eff_max - batch
+        let next_rem: u32 = min_u32(eff_rem - 1u32, next_max)
+        if next_rem > 0u32 {
+            eng.pending = .PullLoop {
+                selected: selected_idx
+                remaining: next_rem
+                max_to_move: next_max
+                expected_item_hash
+                expected_eq_id
+            }
+            return true
+        }
+        return false
+    }
+
+    if had_item && !slot_may_place_carried(target) {
+        return false
+    }
+    let pickup_btn: MouseButton = if !had_item && target.stack.count == 1u32 {
+        .Left
+    } else {
+        .Right
+    }
+    if !scratch_push_click(mut scratch, target.index, pickup_btn, false) {
+        return false
+    }
+    eng.pending = .PullAfterPickup {
+        selected: selected_idx
+        target: target_idx
+        remaining: eff_rem
+        max_to_move: eff_max
+        had_item_on_mouse: had_item
+        expected_item_hash
+        expected_eq_id
+        orig_carried_hash: if had_item { carried.item_hash } else { 0u64 }
+        orig_carried_eq_id: if had_item { carried.eq_id } else { 0u64 }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_pull_after_pickup(
+    mut eng: TweakEngine,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    selected_idx: i32,
+    target_idx: i32,
+    remaining: u32,
+    max_to_move: u32,
+    had_item_on_mouse: bool,
+    expected_item_hash: u64,
+    expected_eq_id: u64,
+    orig_carried_hash: u64,
+    orig_carried_eq_id: u64,
+    mut scratch: EngineScratch,
+) -> bool {
+    eng.pending = .Idle
+    if stack_snapshot_is_empty(carried) {
+        return false
+    }
+    if carried.item_hash != expected_item_hash || carried.eq_id != expected_eq_id {
+        let unchanged_orig: bool = had_item_on_mouse
+            && carried.item_hash == orig_carried_hash
+            && carried.eq_id == orig_carried_eq_id
+        if !unchanged_orig {
+            if slot_at(slots, target_idx) is .Some(tgt) {
+                let put_btn: MouseButton = if had_item_on_mouse { .Right } else { .Left }
+                let _: bool = scratch_push_click(mut scratch, tgt.index, put_btn, false)
+            }
+        }
+        return false
+    }
+    let .Some(selected) = slot_at(slots, selected_idx) else {
+        return false
+    }
+    let num_picked: u32 = carried.count
+    let budget: u32 = MAX_STEP_ACTIONS.to_u32()
+    let move_n: u32 = min_u32(min_u32(num_picked, remaining), max_to_move)
+    let moved: u32 = 0u32
+    if move_n > 0u32 && slot_may_place_carried(selected) && stacks_compatible(selected.stack, carried) {
+        if move_n == num_picked {
+            if scratch_push_click(mut scratch, selected.index, .Left, false) {
+                moved = move_n
+            }
+        } else {
+            let capped: u32 = min_u32(move_n, budget)
+            let k: u32 = 0u32
+            while k < capped {
+                if !scratch_push_click(mut scratch, selected.index, .Right, false) {
+                    break
+                }
+                moved += 1u32
+                k += 1u32
+            }
+        }
+    }
+
+    let next_rem: u32 = if moved > 0u32 { remaining - moved } else { 0u32 }
+    let next_max: u32 = if moved > 0u32 { max_to_move - moved } else { 0u32 }
+    eng.pending = .PullAfterDeposit {
+        selected: selected_idx
+        target: target_idx
+        remaining: next_rem
+        max_to_move: next_max
+        had_item_on_mouse
+        expected_item_hash
+        expected_eq_id
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_pull_after_deposit(
+    mut eng: TweakEngine,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    selected_idx: i32,
+    target_idx: i32,
+    remaining: u32,
+    max_to_move: u32,
+    had_item_on_mouse: bool,
+    expected_item_hash: u64,
+    expected_eq_id: u64,
+    mut scratch: EngineScratch,
+) -> bool {
+    eng.pending = .Idle
+    let has_leftover: bool = !stack_snapshot_is_empty(carried)
+    if had_item_on_mouse || has_leftover {
+        if slot_at(slots, target_idx) is .Some(tgt) {
+            let put_btn: MouseButton = if had_item_on_mouse && has_leftover { .Right } else { .Left }
+            let _: bool = scratch_push_click(mut scratch, tgt.index, put_btn, false)
+        }
+    }
+    if remaining > 0u32 && max_to_move > 0u32 {
+        eng.pending = .PullLoop {
+            selected: selected_idx
+            remaining
+            max_to_move
+            expected_item_hash
+            expected_eq_id
+        }
+        return true
+    }
+    false
+}
+
+/// Advances one step of an active multi-step `TweakEngine` operation using a freshly synced snapshot.
+///
+/// Always terminates within `MAX_PENDING_STEPS` steps and immediately aborts if the screen closes or changes.
+@budget(max_heap_allocs: 0)
+pub fn engine_step_pending(
+    mut eng: TweakEngine,
+    cfg: Config,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    mut scratch: EngineScratch,
+) -> TweakOutcome {
+    scratch_clear_actions(mut scratch)
+    let (changed, reload): (bool, bool) = engine_update_screen(mut eng, screen)
+    let out: TweakOutcome = TweakOutcome {
+        screen_changed: changed
+        reload_config: reload
+        ..tweak_outcome_none()
+    }
+    if changed || !eng.handler_active || eng.pending is .Idle {
+        eng.pending = .Idle
+        eng.pending_steps = 0u32
+        return out
+    }
+    if eng.pending_steps >= MAX_PENDING_STEPS {
+        // Still allow a final put-back phase so a bounded abort never leaves items stranded on the cursor.
+        let is_putback: bool = match eng.pending {
+            .PushAfterDeposit { .. } => true,
+            .PullAfterDeposit { .. } => true,
+            _ => false,
+        }
+        if !is_putback {
+            eng.pending = .Idle
+            eng.pending_steps = 0u32
+            return out
+        }
+    }
+    eng.pending_steps += 1u32
+
+    let op: PendingOp = eng.pending
+    let cont: bool = match op {
+        .Idle => false,
+        .RmbDragNext { slot } => {
+            eng.pending = .Idle
+            if eng.can_do_rmb_drag && cfg.rmb_tweak {
+                if slot_at(slots, slot) is .Some(sel) {
+                    if rmb_tweak_can_click(screen, sel, carried) {
+                        let _: bool = scratch_push_click(mut scratch, sel.index, .Right, false)
+                    }
+                }
+            }
+            false
+        },
+        .CraftingPush { selected, remaining_batches, expected_item_hash, expected_eq_id } => {
+            step_crafting_push(
+                mut eng, screen, slots, carried,
+                selected, remaining_batches, expected_item_hash, expected_eq_id,
+                mut scratch,
+            )
+        },
+        .CraftingPullToCursor { selected, remaining, expected_item_hash, expected_eq_id } => {
+            step_crafting_pull_to_cursor(
+                mut eng, screen, slots, carried,
+                selected, remaining, expected_item_hash, expected_eq_id,
+                mut scratch,
+            )
+        },
+        .PushStart { selected, remaining, expected_item_hash, expected_eq_id } => {
+            step_push_start(
+                mut eng, screen, slots, carried,
+                selected, remaining, expected_item_hash, expected_eq_id,
+                mut scratch,
+            )
+        },
+        .PushAfterPickup {
+            selected, selected_in_player_inv, remaining, had_item_on_mouse,
+            expected_item_hash, expected_eq_id, orig_carried_hash, orig_carried_eq_id,
+        } => {
+            step_push_after_pickup(
+                mut eng, screen, slots, carried,
+                selected, selected_in_player_inv, remaining, had_item_on_mouse,
+                expected_item_hash, expected_eq_id, orig_carried_hash, orig_carried_eq_id,
+                mut scratch,
+            )
+        },
+        .PushAfterDeposit { selected, had_item_on_mouse, remaining_after, expected_item_hash, expected_eq_id } => {
+            step_push_after_deposit(
+                mut eng, slots, carried,
+                selected, had_item_on_mouse, remaining_after, expected_item_hash, expected_eq_id,
+                mut scratch,
+            )
+        },
+        .PullLoop { selected, remaining, max_to_move, expected_item_hash, expected_eq_id } => {
+            step_pull_loop(
+                mut eng, cfg, screen, slots, carried,
+                selected, remaining, max_to_move, expected_item_hash, expected_eq_id,
+                mut scratch,
+            )
+        },
+        .PullAfterPickup {
+            selected, target, remaining, max_to_move, had_item_on_mouse,
+            expected_item_hash, expected_eq_id, orig_carried_hash, orig_carried_eq_id,
+        } => {
+            step_pull_after_pickup(
+                mut eng, slots, carried,
+                selected, target, remaining, max_to_move, had_item_on_mouse,
+                expected_item_hash, expected_eq_id, orig_carried_hash, orig_carried_eq_id,
+                mut scratch,
+            )
+        },
+        .PullAfterDeposit { selected, target, remaining, max_to_move, had_item_on_mouse, expected_item_hash, expected_eq_id } => {
+            step_pull_after_deposit(
+                mut eng, slots, carried,
+                selected, target, remaining, max_to_move, had_item_on_mouse,
+                expected_item_hash, expected_eq_id,
+                mut scratch,
+            )
+        },
+    }
+
+    if !cont {
+        eng.pending = .Idle
+        eng.pending_steps = 0u32
+    } else if eng.pending_steps > MAX_PENDING_STEPS {
+        eng.pending = .Idle
+        eng.pending_steps = 0u32
+        out.needs_continue = false
+        out.action_count = scratch.action_count
+        return out
+    }
+    out.needs_continue = cont
+    out.action_count = scratch.action_count
+    out
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "mousetweaks"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "marrow", caps: [] },
+        Dep { name: "kit_vanilla", caps: [] }
+    ]
+}

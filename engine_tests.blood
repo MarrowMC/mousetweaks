@@ -1,0 +1,1595 @@
+namespace mousetweaks
+
+// Comprehensive unit, upstream-parity, edge-case, zero-allocation, and seeded
+// randomized conservation tests for `engine.blood` against a faithful
+// Minecraft 26.4.1 container click simulator.
+
+priv const ITEM_STONE: u64 = 1u64
+priv const ITEM_COBBLE: u64 = 2u64
+priv const ITEM_DIRT: u64 = 3u64
+priv const ITEM_GOLD: u64 = 4u64
+priv const ITEM_IRON: u64 = 5u64
+priv const ITEM_DIAMOND: u64 = 6u64
+priv const ITEM_EMERALD: u64 = 7u64
+priv const ITEM_COPPER: u64 = 8u64
+priv const ITEM_LAPIS: u64 = 9u64
+priv const ITEM_OAK_LOG: u64 = 10u64
+priv const ITEM_OAK_PLANKS: u64 = 11u64
+priv const ITEM_RAW_IRON: u64 = 12u64
+priv const ITEM_COAL: u64 = 13u64
+priv const ITEM_PEARL: u64 = 14u64
+priv const ITEM_HELMET: u64 = 15u64
+priv const ITEM_BUNDLE: u64 = 16u64
+priv const ITEM_STICK: u64 = 17u64
+priv const ITEM_BIRCH_PLANKS: u64 = 18u64
+priv const ITEM_POTION: u64 = 19u64
+
+@derive(Copy, Eq)
+priv enum SlotRule {
+    Any
+    None
+    FuelOnly
+    HelmetOnly
+    PotionOnly
+}
+
+@derive(Copy, Eq)
+priv struct SimItem {
+    pub item: u64
+    pub eq_id: u64
+    pub count: u32
+    pub max_stack: u32
+    pub is_bundle: bool
+    // Single-slot bundle payload for testing 26.4.1 bundle LMB-insert / RMB-extract / RMB-swap conservation.
+    pub inner_item: u64
+    pub inner_eq: u64
+    pub inner_count: u32
+}
+
+priv fn si_empty() -> SimItem {
+    SimItem {
+        item: 0u64, eq_id: 0u64, count: 0u32, max_stack: 0u32,
+        is_bundle: false, inner_item: 0u64, inner_eq: 0u64, inner_count: 0u32,
+    }
+}
+
+priv fn si_new(item: u64, count: u32) -> SimItem {
+    let ms: u32 = if item == ITEM_PEARL {
+        16u32
+    } else if item == ITEM_HELMET || item == ITEM_BUNDLE || item == ITEM_POTION {
+        1u32
+    } else {
+        64u32
+    }
+    SimItem {
+        item, eq_id: item * 1000u64, count, max_stack: ms,
+        is_bundle: item == ITEM_BUNDLE, inner_item: 0u64, inner_eq: 0u64, inner_count: 0u32,
+    }
+}
+
+priv fn si_meta(item: u64, eq_id: u64, count: u32, max_stack: u32) -> SimItem {
+    SimItem {
+        item, eq_id, count, max_stack,
+        is_bundle: item == ITEM_BUNDLE, inner_item: 0u64, inner_eq: 0u64, inner_count: 0u32,
+    }
+}
+
+priv fn si_bundle_with(inner_item: u64, inner_count: u32, eq_tag: u64) -> SimItem {
+    SimItem {
+        item: ITEM_BUNDLE, eq_id: eq_tag, count: 1u32, max_stack: 1u32,
+        is_bundle: true,
+        inner_item: if inner_count > 0u32 { inner_item } else { 0u64 },
+        inner_eq: if inner_count > 0u32 { inner_item * 1000u64 } else { 0u64 },
+        inner_count,
+    }
+}
+
+priv fn si_is_empty(s: SimItem) -> bool {
+    s.item == 0u64 || s.count == 0u32
+}
+
+priv fn si_same(a: SimItem, b: SimItem) -> bool {
+    !si_is_empty(a) && !si_is_empty(b) && a.item == b.item && a.eq_id == b.eq_id
+}
+
+priv fn si_to_snap(s: SimItem) -> StackSnapshot {
+    if si_is_empty(s) {
+        stack_snapshot_empty()
+    } else {
+        StackSnapshot {
+            item_hash: s.item
+            eq_id: s.eq_id
+            count: s.count
+            max_stack: s.max_stack
+            is_bundle: s.is_bundle
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SimSlot {
+    pub x: i32
+    pub y: i32
+    pub section: SlotSection
+    pub player_inv: bool
+    pub active: bool
+    pub is_result: bool
+    pub non_interactive: bool
+    pub ignored: bool
+    pub destroy_item: bool
+    pub creative_picker: bool
+    pub may_pickup: bool
+    pub slot_cap: u32
+    pub rule: SlotRule
+    pub item: SimItem
+}
+
+priv fn ss_new(x: i32, y: i32, section: SlotSection, player_inv: bool) -> SimSlot {
+    SimSlot {
+        x, y, section, player_inv,
+        active: true, is_result: false, non_interactive: false,
+        ignored: false, destroy_item: false, creative_picker: false,
+        may_pickup: true, slot_cap: 64u32, rule: .Any, item: si_empty(),
+    }
+}
+
+priv fn ss_may_place(sl: SimSlot, st: SimItem) -> bool {
+    if si_is_empty(st) || !sl.active || sl.is_result || sl.non_interactive || sl.destroy_item {
+        return false
+    }
+    match sl.rule {
+        .Any => true,
+        .None => false,
+        .FuelOnly => st.item == ITEM_COAL || st.item == ITEM_OAK_LOG || st.item == ITEM_OAK_PLANKS || st.item == ITEM_STICK,
+        .HelmetOnly => st.item == ITEM_HELMET,
+        .PotionOnly => st.item == ITEM_POTION,
+    }
+}
+
+priv fn ss_max_for(sl: SimSlot, st: SimItem) -> u32 {
+    if si_is_empty(st) {
+        sl.slot_cap
+    } else if st.max_stack < sl.slot_cap {
+        st.max_stack
+    } else {
+        sl.slot_cap
+    }
+}
+
+priv struct SimMenu {
+    pub screen_gen: u64
+    pub container_id: i32
+    pub hovered: i32
+    pub is_creative: bool
+    pub is_marrow_screen: bool
+    pub disable_tweaks: bool
+    pub disable_wheel: bool
+    pub is_crafting: bool
+    pub craft_grid_start: u64
+    pub craft_grid_end: u64
+    pub craft_change_after_one: bool
+    pub crafts_done: u32
+    pub is_furnace: bool
+    pub furnace_cook_progress: u32
+    pub furnace_reset_count: u32
+    pub is_player_inv_only: bool
+    pub ignore_clicks: bool
+    pub vanilla_rmb_quick_craft: bool
+    pub skip_next_release: bool
+    pub cancel_qc_calls: u32
+    pub click_count: u32
+    pub slots: Vec<SimSlot>
+    pub carried: SimItem
+    pub dropped: Vec<SimItem>
+}
+
+priv fn sm_base(cid: i32, gen: u64) -> SimMenu {
+    SimMenu {
+        screen_gen: gen, container_id: cid, hovered: NO_SLOT,
+        is_creative: false, is_marrow_screen: false,
+        disable_tweaks: false, disable_wheel: false,
+        is_crafting: false, craft_grid_start: 0u64, craft_grid_end: 0u64,
+        craft_change_after_one: false, crafts_done: 0u32,
+        is_furnace: false, furnace_cook_progress: 0u32, furnace_reset_count: 0u32,
+        is_player_inv_only: false, ignore_clicks: false,
+        vanilla_rmb_quick_craft: false, skip_next_release: false,
+        cancel_qc_calls: 0u32, click_count: 0u32,
+        slots: Vec.new<SimSlot>(), carried: si_empty(), dropped: Vec.new<SimItem>(),
+    }
+}
+
+priv fn sm_add_player_36(mut m: SimMenu, base_y: i32) {
+    let r: i32 = 0i32
+    while r < 3i32 {
+        let c: i32 = 0i32
+        while c < 9i32 {
+            m.slots.push(ss_new(8i32 + c * 18i32, base_y + r * 18i32, .Inventory, true))
+            c += 1i32
+        }
+        r += 1i32
+    }
+    let c: i32 = 0i32
+    while c < 9i32 {
+        m.slots.push(ss_new(8i32 + c * 18i32, base_y + 58i32, .Hotbar, true))
+        c += 1i32
+    }
+}
+
+priv fn sm_chest(rows: i32, container_below: bool) -> SimMenu {
+    let m: SimMenu = sm_base(1i32, 1u64)
+    let chest_y: i32 = if container_below { 120i32 } else { 18i32 }
+    let player_y: i32 = if container_below { 18i32 } else { 18i32 + rows * 18i32 + 14i32 }
+    let r: i32 = 0i32
+    while r < rows {
+        let c: i32 = 0i32
+        while c < 9i32 {
+            m.slots.push(ss_new(8i32 + c * 18i32, chest_y + r * 18i32, .Container, false))
+            c += 1i32
+        }
+        r += 1i32
+    }
+    sm_add_player_36(mut m, player_y)
+    m
+}
+
+priv fn sm_player_inventory() -> SimMenu {
+    let m: SimMenu = sm_base(0i32, 1u64)
+    m.is_player_inv_only = true
+    m.is_crafting = true
+    m.craft_grid_start = 1u64
+    m.craft_grid_end = 5u64
+    // 0: crafting result
+    let res: SimSlot = ss_new(154i32, 28i32, .Result, false)
+    res.is_result = true
+    res.rule = .None
+    m.slots.push(res)
+    // 1..4: 2x2 crafting grid
+    let i: i32 = 0i32
+    while i < 4i32 {
+        m.slots.push(ss_new(98i32 + (i % 2i32) * 18i32, 18i32 + (i / 2i32) * 18i32, .Input, false))
+        i += 1i32
+    }
+    // 5..8: armor (slot 5 helmet, 6..8 restricted)
+    let a: i32 = 0i32
+    while a < 4i32 {
+        let arm: SimSlot = ss_new(8i32, 8i32 + a * 18i32, .Equipment, true)
+        arm.slot_cap = 1u32
+        arm.rule = if a == 0i32 { .HelmetOnly } else { .None }
+        m.slots.push(arm)
+        a += 1i32
+    }
+    // 9..44: main + hotbar
+    sm_add_player_36(mut m, 84i32)
+    // 45: offhand
+    m.slots.push(ss_new(77i32, 62i32, .Equipment, true))
+    m
+}
+
+priv fn sm_crafting_table() -> SimMenu {
+    let m: SimMenu = sm_base(2i32, 1u64)
+    m.is_crafting = true
+    m.craft_grid_start = 1u64
+    m.craft_grid_end = 10u64
+    let res: SimSlot = ss_new(124i32, 35i32, .Result, false)
+    res.is_result = true
+    res.rule = .None
+    m.slots.push(res)
+    let i: i32 = 0i32
+    while i < 9i32 {
+        m.slots.push(ss_new(30i32 + (i % 3i32) * 18i32, 17i32 + (i / 3i32) * 18i32, .Input, false))
+        i += 1i32
+    }
+    sm_add_player_36(mut m, 84i32)
+    m
+}
+
+priv fn sm_furnace() -> SimMenu {
+    let m: SimMenu = sm_base(3i32, 1u64)
+    m.is_furnace = true
+    m.slots.push(ss_new(56i32, 17i32, .Input, false))
+    let fuel: SimSlot = ss_new(56i32, 53i32, .Fuel, false)
+    fuel.rule = .FuelOnly
+    m.slots.push(fuel)
+    let out: SimSlot = ss_new(116i32, 35i32, .Result, false)
+    out.is_result = true
+    out.rule = .None
+    m.slots.push(out)
+    sm_add_player_36(mut m, 84i32)
+    m
+}
+
+priv fn sm_creative() -> SimMenu {
+    let m: SimMenu = sm_base(0i32, 1u64)
+    m.is_creative = true
+    // 0..8: creative picker slots (non-player-inv)
+    let i: i32 = 0i32
+    while i < 9i32 {
+        let p: SimSlot = ss_new(9i32 + i * 18i32, 18i32, .Container, false)
+        p.creative_picker = true
+        p.item = si_new(ITEM_DIAMOND, 1u32)
+        m.slots.push(p)
+        i += 1i32
+    }
+    // 9..44: player inventory + hotbar
+    sm_add_player_36(mut m, 54i32)
+    // 45: destroy item slot
+    let del: SimSlot = ss_new(173i32, 112i32, .DestroyItem, false)
+    del.destroy_item = true
+    del.rule = .None
+    m.slots.push(del)
+    m
+}
+
+priv fn sm_recompute_craft(mut m: SimMenu) {
+    if !m.is_crafting {
+        return
+    }
+    let log_slots: u32 = 0u32
+    let other_slots: u32 = 0u32
+    let i: u64 = m.craft_grid_start
+    while i < m.craft_grid_end {
+        let it: SimItem = m.slots[i].item
+        if !si_is_empty(it) {
+            if it.item == ITEM_OAK_LOG && it.eq_id == ITEM_OAK_LOG * 1000u64 {
+                log_slots += 1u32
+            } else {
+                other_slots += 1u32
+            }
+        }
+        i += 1u64
+    }
+    if log_slots == 1u32 && other_slots == 0u32 {
+        if m.craft_change_after_one && m.crafts_done >= 1u32 {
+            m.slots[0u64].item = si_new(ITEM_BIRCH_PLANKS, 4u32)
+        } else {
+            m.slots[0u64].item = si_new(ITEM_OAK_PLANKS, 4u32)
+        }
+    } else {
+        m.slots[0u64].item = si_empty()
+    }
+}
+
+priv fn sm_consume_craft_ingredients(mut m: SimMenu) {
+    let i: u64 = m.craft_grid_start
+    while i < m.craft_grid_end {
+        let it: SimItem = m.slots[i].item
+        if !si_is_empty(it) {
+            if it.count > 1u32 {
+                it.count -= 1u32
+                m.slots[i].item = it
+            } else {
+                m.slots[i].item = si_empty()
+            }
+        }
+        i += 1u64
+    }
+    m.crafts_done += 1u32
+    sm_recompute_craft(mut m)
+}
+
+priv fn sm_insert_range(mut m: SimMenu, item: SimItem, from: u64, to: u64) -> SimItem {
+    let st: SimItem = item
+    // Pass 1: merge into matching stacks.
+    let i: u64 = from
+    while i < to && !si_is_empty(st) {
+        let sl: SimSlot = m.slots[i]
+        if ss_may_place(sl, st) && si_same(sl.item, st) {
+            let cap: u32 = ss_max_for(sl, st)
+            if sl.item.count < cap {
+                let room: u32 = cap - sl.item.count
+                let take: u32 = if st.count < room { st.count } else { room }
+                sl.item.count += take
+                st.count -= take
+                m.slots[i] = sl
+                if st.count == 0u32 {
+                    st = si_empty()
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Pass 2: empty slots.
+    let j: u64 = from
+    while j < to && !si_is_empty(st) {
+        let sl: SimSlot = m.slots[j]
+        if ss_may_place(sl, st) && si_is_empty(sl.item) {
+            let cap: u32 = ss_max_for(sl, st)
+            let take: u32 = if st.count < cap { st.count } else { cap }
+            if take > 0u32 {
+                let placed: SimItem = st
+                placed.count = take
+                sl.item = placed
+                m.slots[j] = sl
+                st.count -= take
+                if st.count == 0u32 {
+                    st = si_empty()
+                }
+            }
+        }
+        j += 1u64
+    }
+    st
+}
+
+priv fn sm_apply_click(mut m: SimMenu, click: SlotClick) {
+    m.click_count += 1u32
+    if m.ignore_clicks || click.slot < 0i32 || click.slot.to_u64() >= m.slots.len() {
+        return
+    }
+    let idx: u64 = click.slot.to_u64()
+    let sl: SimSlot = m.slots[idx]
+    if !sl.active || sl.non_interactive || sl.destroy_item || sl.creative_picker {
+        // Mouse Tweaks must never click destroy/picker/non-interactive slots; guard strictly in tests.
+        return
+    }
+
+    if click.shift {
+        if si_is_empty(sl.item) || !sl.may_pickup {
+            return
+        }
+        if m.is_crafting && idx == 0u64 {
+            // Craft one batch on shift-click in simulator.
+            let batch: SimItem = sl.item
+            let rem: SimItem = sm_insert_range(mut m, batch, m.craft_grid_end, m.slots.len())
+            if rem.count < batch.count {
+                sm_consume_craft_ingredients(mut m)
+                if !si_is_empty(rem) {
+                    m.dropped.push(rem)
+                }
+            }
+            return
+        }
+        let moving: SimItem = sl.item
+        let rem: SimItem = if m.is_player_inv_only && sl.player_inv {
+            if idx >= 9u64 && idx < 36u64 {
+                sm_insert_range(mut m, moving, 36u64, 45u64)
+            } else if idx >= 36u64 && idx < 45u64 {
+                sm_insert_range(mut m, moving, 9u64, 36u64)
+            } else {
+                sm_insert_range(mut m, moving, 9u64, 45u64)
+            }
+        } else if m.is_creative && sl.player_inv {
+            if idx >= 9u64 && idx < 36u64 {
+                sm_insert_range(mut m, moving, 36u64, 45u64)
+            } else {
+                sm_insert_range(mut m, moving, 9u64, 36u64)
+            }
+        } else if sl.player_inv {
+            // Move into non-player slots.
+            let first_p: u64 = 0u64
+            while first_p < m.slots.len() && !m.slots[first_p].player_inv {
+                first_p += 1u64
+            }
+            sm_insert_range(mut m, moving, 0u64, first_p)
+        } else {
+            let first_p: u64 = 0u64
+            while first_p < m.slots.len() && !m.slots[first_p].player_inv {
+                first_p += 1u64
+            }
+            sm_insert_range(mut m, moving, first_p, m.slots.len())
+        }
+        m.slots[idx].item = rem
+        if m.is_furnace && idx == 0u64 && si_is_empty(m.slots[0u64].item) {
+            m.furnace_cook_progress = 0u32
+            m.furnace_reset_count += 1u32
+        }
+        sm_recompute_craft(mut m)
+        return
+    }
+
+    let cur: SimItem = m.carried
+    let sit: SimItem = sl.item
+
+    // Result slot pickup.
+    if sl.is_result {
+        if si_is_empty(sit) || !sl.may_pickup {
+            return
+        }
+        if si_is_empty(cur) {
+            m.carried = sit
+            if m.is_crafting && idx == 0u64 {
+                sm_consume_craft_ingredients(mut m)
+            } else {
+                m.slots[idx].item = si_empty()
+            }
+        } else if si_same(cur, sit) && cur.count + sit.count <= cur.max_stack {
+            cur.count += sit.count
+            m.carried = cur
+            if m.is_crafting && idx == 0u64 {
+                sm_consume_craft_ingredients(mut m)
+            } else {
+                m.slots[idx].item = si_empty()
+            }
+        }
+        return
+    }
+
+    // Minecraft 26.4.1 BundleItem overrideStackedOnOther / overrideOtherStackedOnMe.
+    if !si_is_empty(cur) && cur.is_bundle {
+        if click.button == .Left && !si_is_empty(sit) && !sit.is_bundle && sl.may_pickup {
+            // LMB inserts slot item into bundle (when empty or matching inner).
+            if cur.inner_count == 0u32 || (cur.inner_item == sit.item && cur.inner_eq == sit.eq_id) {
+                let room: u32 = if cur.inner_count < 64u32 { 64u32 - cur.inner_count } else { 0u32 }
+                let take: u32 = if sit.count < room { sit.count } else { room }
+                if take > 0u32 {
+                    cur.inner_item = sit.item
+                    cur.inner_eq = sit.eq_id
+                    cur.inner_count += take
+                    sit.count -= take
+                    m.carried = cur
+                    m.slots[idx].item = if sit.count == 0u32 { si_empty() } else { sit }
+                    sm_recompute_craft(mut m)
+                    return
+                }
+            }
+        } else if click.button == .Right && si_is_empty(sit) && cur.inner_count > 0u32 {
+            // RMB with bundle on empty slot extracts the inner stack into the slot.
+            let out_it: SimItem = si_meta(cur.inner_item, cur.inner_eq, cur.inner_count, 64u32)
+            if ss_may_place(sl, out_it) {
+                let cap: u32 = ss_max_for(sl, out_it)
+                let take: u32 = if out_it.count < cap { out_it.count } else { cap }
+                out_it.count = take
+                m.slots[idx].item = out_it
+                cur.inner_count -= take
+                if cur.inner_count == 0u32 {
+                    cur.inner_item = 0u64
+                    cur.inner_eq = 0u64
+                }
+                m.carried = cur
+                sm_recompute_craft(mut m)
+                return
+            }
+        }
+    }
+    if !si_is_empty(sit) && sit.is_bundle {
+        if click.button == .Left && !si_is_empty(cur) && !cur.is_bundle {
+            if sit.inner_count == 0u32 || (sit.inner_item == cur.item && sit.inner_eq == cur.eq_id) {
+                let room: u32 = if sit.inner_count < 64u32 { 64u32 - sit.inner_count } else { 0u32 }
+                let take: u32 = if cur.count < room { cur.count } else { room }
+                if take > 0u32 {
+                    sit.inner_item = cur.item
+                    sit.inner_eq = cur.eq_id
+                    sit.inner_count += take
+                    cur.count -= take
+                    m.slots[idx].item = sit
+                    m.carried = if cur.count == 0u32 { si_empty() } else { cur }
+                    sm_recompute_craft(mut m)
+                    return
+                }
+            }
+        } else if click.button == .Right && si_is_empty(cur) && sit.inner_count > 0u32 {
+            // RMB with empty cursor on a bundle extracts from the bundle instead of picking it up!
+            let out_it: SimItem = si_meta(sit.inner_item, sit.inner_eq, sit.inner_count, 64u32)
+            sit.inner_item = 0u64
+            sit.inner_eq = 0u64
+            sit.inner_count = 0u32
+            m.slots[idx].item = sit
+            m.carried = out_it
+            sm_recompute_craft(mut m)
+            return
+        }
+    }
+
+    // Standard PICKUP (LMB / RMB).
+    if si_is_empty(sit) {
+        if !si_is_empty(cur) && ss_may_place(sl, cur) {
+            let cap: u32 = ss_max_for(sl, cur)
+            let want: u32 = if click.button == .Left { cur.count } else { 1u32 }
+            let take: u32 = if want < cap { want } else { cap }
+            if take > 0u32 {
+                let placed: SimItem = cur
+                placed.count = take
+                m.slots[idx].item = placed
+                cur.count -= take
+                m.carried = if cur.count == 0u32 { si_empty() } else { cur }
+            }
+        }
+    } else if si_is_empty(cur) {
+        if sl.may_pickup {
+            let take: u32 = if click.button == .Left {
+                sit.count
+            } else {
+                (sit.count + 1u32) / 2u32
+            }
+            let picked: SimItem = sit
+            picked.count = take
+            m.carried = picked
+            sit.count -= take
+            m.slots[idx].item = if sit.count == 0u32 { si_empty() } else { sit }
+        }
+    } else if si_same(sit, cur) {
+        if ss_may_place(sl, cur) {
+            let cap: u32 = ss_max_for(sl, cur)
+            if sit.count < cap {
+                let room: u32 = cap - sit.count
+                let want: u32 = if click.button == .Left { cur.count } else { 1u32 }
+                let take: u32 = if want < room { want } else { room }
+                sit.count += take
+                cur.count -= take
+                m.slots[idx].item = sit
+                m.carried = if cur.count == 0u32 { si_empty() } else { cur }
+            }
+        }
+    } else {
+        // Swap incompatible stacks (both LMB and RMB in vanilla when mayPlace & mayPickup & fits).
+        if sl.may_pickup && ss_may_place(sl, cur) && cur.count <= ss_max_for(sl, cur) {
+            m.slots[idx].item = cur
+            m.carried = sit
+        }
+    }
+
+    if m.is_furnace && idx == 0u64 && si_is_empty(m.slots[0u64].item) {
+        m.furnace_cook_progress = 0u32
+        m.furnace_reset_count += 1u32
+    }
+    sm_recompute_craft(mut m)
+}
+
+priv fn sm_escape_close(mut m: SimMenu, mut eng: TweakEngine) {
+    engine_cancel_gesture(mut eng)
+    let _ = engine_update_screen(mut eng, screen_meta_closed())
+    if !si_is_empty(m.carried) {
+        let rem: SimItem = m.carried
+        m.carried = si_empty()
+        let i: u64 = 0u64
+        while i < m.slots.len() && !si_is_empty(rem) {
+            if m.slots[i].player_inv {
+                rem = sm_insert_range(mut m, rem, i, i + 1u64)
+            }
+            i += 1u64
+        }
+        if !si_is_empty(rem) {
+            m.dropped.push(rem)
+        }
+    }
+    m.vanilla_rmb_quick_craft = false
+    m.skip_next_release = false
+    m.screen_gen += 1u64
+}
+
+priv fn sm_snapshot(m: SimMenu, mut out: Vec<SlotSnapshot>) -> (ScreenMeta, StackSnapshot) {
+    out.clear()
+    let hov_item: SimItem = if m.hovered >= 0i32 && m.hovered.to_u64() < m.slots.len() {
+        m.slots[m.hovered.to_u64()].item
+    } else {
+        si_empty()
+    }
+    let i: u64 = 0u64
+    while i < m.slots.len() {
+        let sl: SimSlot = m.slots[i]
+        let f: u32 = 0u32
+        if sl.player_inv { f = f | SLOT_META_PLAYER_INV }
+        if sl.active { f = f | SLOT_META_ACTIVE }
+        if sl.is_result { f = f | SLOT_META_RESULT }
+        if sl.non_interactive { f = f | SLOT_META_NON_INTERACTIVE }
+        if sl.may_pickup { f = f | SLOT_META_MAY_PICKUP }
+        if ss_may_place(sl, m.carried) { f = f | SLOT_META_MAY_PLACE_CARRIED }
+        if ss_may_place(sl, hov_item) { f = f | SLOT_META_MAY_PLACE_HOVERED }
+        if sl.ignored { f = f | SLOT_META_IGNORED }
+        if sl.destroy_item { f = f | SLOT_META_DESTROY_ITEM }
+        if sl.creative_picker { f = f | SLOT_META_CREATIVE_PICKER }
+        out.push(SlotSnapshot {
+            index: i.to_i32()
+            x: sl.x, y: sl.y, w: 16i32, h: 16i32
+            section: sl.section
+            flags: f
+            max_stack: ss_max_for(sl, sl.item)
+            max_stack_carried: if si_is_empty(m.carried) { 0u32 } else { ss_max_for(sl, m.carried) }
+            max_stack_hovered: if si_is_empty(hov_item) { 0u32 } else { ss_max_for(sl, hov_item) }
+            stack: si_to_snap(sl.item)
+        })
+        i += 1u64
+    }
+    let meta: ScreenMeta = ScreenMeta {
+        open: true
+        screen_gen: m.screen_gen
+        container_id: m.container_id
+        hovered_slot: m.hovered
+        is_creative: m.is_creative
+        is_marrow_screen: m.is_marrow_screen
+        disable_mouse_tweaks: m.disable_tweaks
+        disable_wheel_tweak: m.disable_wheel
+    }
+    (meta, si_to_snap(m.carried))
+}
+
+priv fn sm_drain_outcome(
+    mut m: SimMenu,
+    mut eng: TweakEngine,
+    cfg: Config,
+    first: TweakOutcome,
+    mut scratch: EngineScratch,
+    mut snaps: Vec<SlotSnapshot>,
+) -> u32 {
+    let cur: TweakOutcome = first
+    let steps: u32 = 0u32
+    while true {
+        if cur.cancel_rmb_quick_craft {
+            m.vanilla_rmb_quick_craft = false
+            m.cancel_qc_calls += 1u32
+        }
+        if cur.skip_next_release {
+            m.skip_next_release = true
+        }
+        let i: u32 = 0u32
+        while i < cur.action_count {
+            let c: SlotClick = scratch.actions[i.to_u64()]
+            // Verify engine never targets a destroy or creative picker or non-interactive slot.
+            if c.slot >= 0i32 && c.slot.to_u64() < m.slots.len() {
+                let ts: SimSlot = m.slots[c.slot.to_u64()]
+                assert !ts.destroy_item && !ts.creative_picker && !ts.non_interactive && !ts.ignored && ts.active
+            }
+            sm_apply_click(mut m, c)
+            i += 1u32
+        }
+        if !cur.needs_continue {
+            break
+        }
+        steps += 1u32
+        assert steps <= MAX_PENDING_STEPS + 2u32
+        let (meta, carried): (ScreenMeta, StackSnapshot) = sm_snapshot(m, mut snaps)
+        cur = engine_step_pending(mut eng, cfg, meta, snaps.view_of(), carried, mut scratch)
+    }
+    assert !engine_has_pending(eng)
+    steps
+}
+
+priv fn sm_press(
+    mut m: SimMenu,
+    mut eng: TweakEngine,
+    cfg: Config,
+    slot: i32,
+    btn: MouseButton,
+    shift: bool,
+    mut scratch: EngineScratch,
+    mut snaps: Vec<SlotSnapshot>,
+) {
+    m.hovered = slot
+    let (meta, carried): (ScreenMeta, StackSnapshot) = sm_snapshot(m, mut snaps)
+    let out: TweakOutcome = engine_on_mouse_clicked(mut eng, cfg, meta, snaps.view_of(), carried, btn, mut scratch)
+    let _: u32 = sm_drain_outcome(mut m, mut eng, cfg, out, mut scratch, mut snaps)
+    if !out.handled {
+        // Simulate vanilla mouseClicked: LMB with empty cursor picks up / shift-clicks immediately;
+        // RMB with carried item starts vanilla quick-craft (places on release unless cancelled).
+        if btn == .Left && si_is_empty(m.carried) && slot >= 0i32 {
+            sm_apply_click(mut m, SlotClick { slot, button: .Left, shift })
+        } else if btn == .Right && !si_is_empty(m.carried) {
+            m.vanilla_rmb_quick_craft = true
+        }
+    }
+}
+
+priv fn sm_drag(
+    mut m: SimMenu,
+    mut eng: TweakEngine,
+    cfg: Config,
+    slot: i32,
+    btn: MouseButton,
+    shift: bool,
+    mut scratch: EngineScratch,
+    mut snaps: Vec<SlotSnapshot>,
+) -> TweakOutcome {
+    m.hovered = slot
+    let (meta, carried): (ScreenMeta, StackSnapshot) = sm_snapshot(m, mut snaps)
+    let out: TweakOutcome = engine_on_mouse_drag(mut eng, cfg, meta, snaps.view_of(), carried, btn, shift, mut scratch)
+    let _: u32 = sm_drain_outcome(mut m, mut eng, cfg, out, mut scratch, mut snaps)
+    out
+}
+
+priv fn sm_release(
+    mut m: SimMenu,
+    mut eng: TweakEngine,
+    cfg: Config,
+    slot: i32,
+    btn: MouseButton,
+    mut scratch: EngineScratch,
+    mut snaps: Vec<SlotSnapshot>,
+) {
+    m.hovered = slot
+    let (meta, _carried): (ScreenMeta, StackSnapshot) = sm_snapshot(m, mut snaps)
+    let out: TweakOutcome = engine_on_mouse_released(mut eng, meta, btn, mut scratch)
+    let _: u32 = sm_drain_outcome(mut m, mut eng, cfg, out, mut scratch, mut snaps)
+    if m.skip_next_release {
+        m.skip_next_release = false
+    } else if btn == .Right && m.vanilla_rmb_quick_craft && slot >= 0i32 {
+        // Single right-click without dragging out places 1 item via vanilla.
+        sm_apply_click(mut m, SlotClick { slot, button: .Right, shift: false })
+    }
+    m.vanilla_rmb_quick_craft = false
+}
+
+priv fn sm_scroll(
+    mut m: SimMenu,
+    mut eng: TweakEngine,
+    cfg: Config,
+    slot: i32,
+    delta: f64,
+    consumed: bool,
+    mut scratch: EngineScratch,
+    mut snaps: Vec<SlotSnapshot>,
+) -> bool {
+    m.hovered = slot
+    let (meta, carried): (ScreenMeta, StackSnapshot) = sm_snapshot(m, mut snaps)
+    let out: TweakOutcome = engine_on_mouse_scrolled(mut eng, cfg, meta, snaps.view_of(), carried, delta, consumed, mut scratch)
+    let _: u32 = sm_drain_outcome(mut m, mut eng, cfg, out, mut scratch, mut snaps)
+    out.handled
+}
+
+priv fn add_tally(mut map: Map<u64, u64>, it: SimItem) {
+    if si_is_empty(it) {
+        return
+    }
+    let key: u64 = (it.item << 32u64) ^ it.eq_id
+    let prev: u64 = map.lookup(key) ?? 0u64
+    map.insert(key, prev + it.count.to_u64())
+    if it.is_bundle && it.inner_count > 0u32 {
+        let ikey: u64 = (it.inner_item << 32u64) ^ it.inner_eq
+        let iprev: u64 = map.lookup(ikey) ?? 0u64
+        map.insert(ikey, iprev + it.inner_count.to_u64())
+    }
+}
+
+priv fn sm_tally(m: SimMenu) -> Map<u64, u64> {
+    let map: Map<u64, u64> = Map.new<u64, u64>()
+    let i: u64 = 0u64
+    while i < m.slots.len() {
+        let sl: SimSlot = m.slots[i]
+        // Crafting preview slot 0 is synthesized from grid ingredients, not owned inventory.
+        if !(m.is_crafting && i == 0u64) && !sl.creative_picker && !sl.non_interactive {
+            add_tally(mut map, sl.item)
+        }
+        i += 1u64
+    }
+    add_tally(mut map, m.carried)
+    let d: u64 = 0u64
+    while d < m.dropped.len() {
+        add_tally(mut map, m.dropped[d])
+        d += 1u64
+    }
+    map
+}
+
+priv fn assert_tally_eq(before: Map<u64, u64>, after: Map<u64, u64>) {
+    let bk: [u64] = before.keys_view()
+    let i: u64 = 0u64
+    while i < bk.len() {
+        let k: u64 = bk[i]
+        assert (before.lookup(k) ?? 0u64) == (after.lookup(k) ?? 0u64)
+        i += 1u64
+    }
+    let ak: [u64] = after.keys_view()
+    let j: u64 = 0u64
+    while j < ak.len() {
+        let k: u64 = ak[j]
+        assert (before.lookup(k) ?? 0u64) == (after.lookup(k) ?? 0u64)
+        j += 1u64
+    }
+}
+
+test "upstream_rmb_tweak_multipass_and_edge_cases" {
+    let cfg: Config = config_default()
+    let eng: TweakEngine = engine_new()
+    let scratch: EngineScratch = engine_scratch_new()
+    let snaps: Vec<SlotSnapshot> = Vec.new<SlotSnapshot>()
+    let m: SimMenu = sm_player_inventory()
+    m.carried = si_new(ITEM_STONE, 64u32)
+    let before: Map<u64, u64> = sm_tally(m)
+
+    // Circle over slots 9, 10, 11, 12 twice -> 2 each, 56 remaining.
+    sm_press(mut m, mut eng, cfg, 9i32, .Right, false, mut scratch, mut snaps)
+    assert m.vanilla_rmb_quick_craft
+    assert m.cancel_qc_calls == 0u32
+    // Dragging inside the same slot does nothing and does not cancel vanilla quick-craft.
+    let same_out: TweakOutcome = sm_drag(mut m, mut eng, cfg, 9i32, .Right, false, mut scratch, mut snaps)
+    assert !same_out.cancel_rmb_quick_craft && same_out.action_count == 0u32
+
+    let _ = sm_drag(mut m, mut eng, cfg, 10i32, .Right, false, mut scratch, mut snaps)
+    assert !m.vanilla_rmb_quick_craft && m.cancel_qc_calls == 1u32 && m.skip_next_release
+    let _ = sm_drag(mut m, mut eng, cfg, 11i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 12i32, .Right, false, mut scratch, mut snaps)
+    // Second pass back over already-visited slots.
+    let _ = sm_drag(mut m, mut eng, cfg, 9i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 10i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 11i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 12i32, .Right, false, mut scratch, mut snaps)
+    // Drag over crafting output (0) and helmet armor slot (5) -> skipped!
+    let _ = sm_drag(mut m, mut eng, cfg, 0i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 5i32, .Right, false, mut scratch, mut snaps)
+    sm_release(mut m, mut eng, cfg, 12i32, .Right, mut scratch, mut snaps)
+
+    assert m.cancel_qc_calls == 1u32
+    assert m.slots[9u64].item.count == 2u32
+    assert m.slots[10u64].item.count == 2u32
+    assert m.slots[11u64].item.count == 2u32
+    assert m.slots[12u64].item.count == 2u32
+    assert si_is_empty(m.slots[0u64].item)
+    assert si_is_empty(m.slots[5u64].item)
+    assert m.carried.count == 56u32
+    assert_tally_eq(before, sm_tally(m))
+
+    // Single RMB click without leaving slot lets vanilla place 1 item.
+    sm_press(mut m, mut eng, cfg, 13i32, .Right, false, mut scratch, mut snaps)
+    sm_release(mut m, mut eng, cfg, 13i32, .Right, mut scratch, mut snaps)
+    assert m.slots[13u64].item.count == 1u32
+    assert m.carried.count == 55u32
+    assert m.cancel_qc_calls == 1u32
+
+    // Edge case: carrying count == 1 and dragging from slot 14 (empty) to slot 15 (10 stone)
+    // must place 1 in slot 14 and MUST NOT pick up half of slot 15!
+    let m2: SimMenu = sm_chest(3i32, false)
+    m2.carried = si_new(ITEM_STONE, 1u32)
+    m2.slots[1u64].item = si_new(ITEM_STONE, 10u32)
+    let b2: Map<u64, u64> = sm_tally(m2)
+    engine_reset(mut eng)
+    sm_press(mut m2, mut eng, cfg, 0i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m2, mut eng, cfg, 1i32, .Right, false, mut scratch, mut snaps)
+    sm_release(mut m2, mut eng, cfg, 1i32, .Right, mut scratch, mut snaps)
+    assert m2.slots[0u64].item.count == 1u32
+    assert m2.slots[1u64].item.count == 10u32
+    assert si_is_empty(m2.carried)
+    assert_tally_eq(b2, sm_tally(m2))
+
+    // Respects max_stack (16 for ender pearls), overstacked slots, and component eq_id.
+    let m3: SimMenu = sm_chest(3i32, false)
+    m3.carried = si_meta(ITEM_PEARL, 100u64, 5u32, 16u32)
+    m3.slots[0u64].item = si_meta(ITEM_PEARL, 100u64, 16u32, 16u32)
+    m3.slots[1u64].item = si_meta(ITEM_PEARL, 100u64, 20u32, 16u32)
+    m3.slots[2u64].item = si_meta(ITEM_PEARL, 200u64, 1u32, 16u32)
+    m3.slots[3u64].item = si_meta(ITEM_PEARL, 100u64, 15u32, 16u32)
+    let b3: Map<u64, u64> = sm_tally(m3)
+    engine_reset(mut eng)
+    sm_press(mut m3, mut eng, cfg, NO_SLOT, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m3, mut eng, cfg, 0i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m3, mut eng, cfg, 1i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m3, mut eng, cfg, 2i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m3, mut eng, cfg, 3i32, .Right, false, mut scratch, mut snaps)
+    sm_release(mut m3, mut eng, cfg, 3i32, .Right, mut scratch, mut snaps)
+    assert m3.slots[0u64].item.count == 16u32
+    assert m3.slots[1u64].item.count == 20u32
+    assert m3.slots[2u64].item.count == 1u32 && m3.slots[2u64].item.eq_id == 200u64
+    assert m3.slots[3u64].item.count == 16u32
+    assert m3.carried.count == 4u32
+    assert_tally_eq(b3, sm_tally(m3))
+
+    // Disabled RMBTweak leaves vanilla quick-craft untouched.
+    let cfg_off: Config = Config { rmb_tweak: false, ..config_default() }
+    engine_reset(mut eng)
+    m3.cancel_qc_calls = 0u32
+    sm_press(mut m3, mut eng, cfg_off, 4i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m3, mut eng, cfg_off, 5i32, .Right, false, mut scratch, mut snaps)
+    assert m3.vanilla_rmb_quick_craft && m3.cancel_qc_calls == 0u32
+    assert si_is_empty(m3.slots[4u64].item) && si_is_empty(m3.slots[5u64].item)
+}
+
+test "upstream_lmb_tweaks_with_and_without_item" {
+    let cfg: Config = config_default()
+    let eng: TweakEngine = engine_new()
+    let scratch: EngineScratch = engine_scratch_new()
+    let snaps: Vec<SlotSnapshot> = Vec.new<SlotSnapshot>()
+
+    // LMB tweak with item: collects matching cobble, skips dirt, skips named cobble (different eq_id), skips overflow.
+    let m: SimMenu = sm_player_inventory()
+    m.slots[9u64].item = si_new(ITEM_COBBLE, 10u32)
+    m.slots[10u64].item = si_new(ITEM_DIRT, 10u32)
+    m.slots[11u64].item = si_new(ITEM_COBBLE, 10u32)
+    m.slots[12u64].item = si_meta(ITEM_COBBLE, 999999u64, 5u32, 64u32)
+    m.slots[13u64].item = si_new(ITEM_COBBLE, 50u32)
+    m.slots[36u64].item = si_new(ITEM_COBBLE, 5u32)
+    let before: Map<u64, u64> = sm_tally(m)
+
+    sm_press(mut m, mut eng, cfg, 36i32, .Left, false, mut scratch, mut snaps)
+    assert m.carried.item == ITEM_COBBLE && m.carried.count == 5u32
+    let _ = sm_drag(mut m, mut eng, cfg, 9i32, .Left, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 10i32, .Left, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 11i32, .Left, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 12i32, .Left, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 13i32, .Left, false, mut scratch, mut snaps)
+    sm_release(mut m, mut eng, cfg, 13i32, .Left, mut scratch, mut snaps)
+
+    assert m.carried.count == 25u32
+    assert si_is_empty(m.slots[9u64].item)
+    assert m.slots[10u64].item.count == 10u32
+    assert si_is_empty(m.slots[11u64].item)
+    assert m.slots[12u64].item.count == 5u32 && m.slots[12u64].item.eq_id == 999999u64
+    assert m.slots[13u64].item.count == 50u32
+    assert_tally_eq(before, sm_tally(m))
+
+    // Pressing LMB while ALREADY carrying an item must NOT arm LMB tweak (preserves vanilla LMB split drag).
+    m.slots[14u64].item = si_new(ITEM_COBBLE, 4u32)
+    sm_press(mut m, mut eng, cfg, 15i32, .Left, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 14i32, .Left, false, mut scratch, mut snaps)
+    assert m.carried.count == 25u32 && m.slots[14u64].item.count == 4u32
+
+    // Shift+LMB with item moves only matching items to the other inventory.
+    let mc: SimMenu = sm_chest(3i32, false)
+    mc.slots[0u64].item = si_new(ITEM_COBBLE, 1u32)
+    mc.slots[1u64].item = si_new(ITEM_COBBLE, 20u32)
+    mc.slots[2u64].item = si_new(ITEM_DIRT, 12u32)
+    mc.slots[3u64].item = si_meta(ITEM_COBBLE, 777u64, 8u32, 64u32)
+    mc.slots[4u64].item = si_new(ITEM_COBBLE, 15u32)
+    let bc: Map<u64, u64> = sm_tally(mc)
+    engine_reset(mut eng)
+    sm_press(mut mc, mut eng, cfg, 0i32, .Left, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut mc, mut eng, cfg, 1i32, .Left, true, mut scratch, mut snaps)
+    let _ = sm_drag(mut mc, mut eng, cfg, 2i32, .Left, true, mut scratch, mut snaps)
+    let _ = sm_drag(mut mc, mut eng, cfg, 3i32, .Left, true, mut scratch, mut snaps)
+    let _ = sm_drag(mut mc, mut eng, cfg, 4i32, .Left, true, mut scratch, mut snaps)
+    sm_release(mut mc, mut eng, cfg, 4i32, .Left, mut scratch, mut snaps)
+    assert mc.carried.count == 1u32
+    assert si_is_empty(mc.slots[1u64].item) && si_is_empty(mc.slots[4u64].item)
+    assert mc.slots[2u64].item.count == 12u32
+    assert mc.slots[3u64].item.count == 8u32
+    assert mc.slots[27u64].item.item == ITEM_COBBLE && mc.slots[27u64].item.count == 35u32
+    assert_tally_eq(bc, sm_tally(mc))
+
+    // LMB tweak without item: Shift+LMB drag from empty slot moves every hovered slot.
+    let mw: SimMenu = sm_player_inventory()
+    mw.slots[9u64].item = si_new(ITEM_DIRT, 16u32)
+    mw.slots[10u64].item = si_new(ITEM_COBBLE, 16u32)
+    mw.slots[11u64].item = si_new(ITEM_DIRT, 16u32)
+    let bw: Map<u64, u64> = sm_tally(mw)
+    engine_reset(mut eng)
+    sm_press(mut mw, mut eng, cfg, 12i32, .Left, true, mut scratch, mut snaps)
+    // Without shift: does nothing.
+    let _ = sm_drag(mut mw, mut eng, cfg, 9i32, .Left, false, mut scratch, mut snaps)
+    assert mw.slots[9u64].item.count == 16u32
+    // With shift: quick-moves all.
+    let _ = sm_drag(mut mw, mut eng, cfg, 10i32, .Left, true, mut scratch, mut snaps)
+    let _ = sm_drag(mut mw, mut eng, cfg, 11i32, .Left, true, mut scratch, mut snaps)
+    let _ = sm_drag(mut mw, mut eng, cfg, 9i32, .Left, true, mut scratch, mut snaps)
+    sm_release(mut mw, mut eng, cfg, 9i32, .Left, mut scratch, mut snaps)
+    assert si_is_empty(mw.slots[9u64].item) && si_is_empty(mw.slots[10u64].item) && si_is_empty(mw.slots[11u64].item)
+    assert mw.slots[36u64].item.item == ITEM_COBBLE && mw.slots[36u64].item.count == 16u32
+    assert mw.slots[37u64].item.item == ITEM_DIRT && mw.slots[37u64].item.count == 32u32
+    assert si_is_empty(mw.carried)
+    assert_tally_eq(bw, sm_tally(mw))
+
+    // Capped slot (slot_cap == 4) must not trap carried stack on LMB merge.
+    let mcap: SimMenu = sm_chest(1i32, false)
+    mcap.slots[0u64].slot_cap = 4u32
+    mcap.slots[0u64].item = si_new(ITEM_STONE, 3u32)
+    mcap.slots[9u64].item = si_new(ITEM_STONE, 3u32)
+    engine_reset(mut eng)
+    sm_press(mut mcap, mut eng, cfg, 9i32, .Left, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut mcap, mut eng, cfg, 0i32, .Left, false, mut scratch, mut snaps)
+    assert mcap.carried.count == 3u32 && mcap.slots[0u64].item.count == 3u32
+}
+
+test "upstream_wheel_tweak_push_and_pull_edge_cases" {
+    let cfg: Config = config_default()
+    let eng: TweakEngine = engine_new()
+    let scratch: EngineScratch = engine_scratch_new()
+    let snaps: Vec<SlotSnapshot> = Vec.new<SlotSnapshot>()
+
+    // Basic push & pull (upstream testWheelTweak).
+    let m: SimMenu = sm_chest(3i32, false)
+    m.slots[0u64].item = si_new(ITEM_GOLD, 32u32)
+    m.slots[54u64].item = si_new(ITEM_IRON, 16u32)
+    let b: Map<u64, u64> = sm_tally(m)
+    assert sm_scroll(mut m, mut eng, cfg, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert m.slots[0u64].item.count == 31u32 && m.slots[27u64].item.count == 1u32
+    assert sm_scroll(mut m, mut eng, cfg, 0i32, -3.0f64, false, mut scratch, mut snaps)
+    assert m.slots[0u64].item.count == 28u32 && m.slots[27u64].item.count == 4u32
+    assert sm_scroll(mut m, mut eng, cfg, 54i32, -1.0f64, false, mut scratch, mut snaps)
+    assert m.slots[54u64].item.count == 15u32 && m.slots[1u64].item.count == 1u32
+    assert sm_scroll(mut m, mut eng, cfg, 1i32, 2.0f64, false, mut scratch, mut snaps)
+    assert m.slots[54u64].item.count == 13u32 && m.slots[1u64].item.count == 3u32
+    assert si_is_empty(m.carried)
+    assert_tally_eq(b, sm_tally(m))
+
+    // Push edge cases 1..6 + multi-pass push (> ceil(n/2)).
+    let mp: SimMenu = sm_chest(3i32, false)
+    mp.slots[0u64].item = si_new(ITEM_GOLD, 2u32)
+    mp.slots[1u64].item = si_new(ITEM_IRON, 3u32)
+    mp.slots[2u64].item = si_new(ITEM_GOLD, 8u32)
+    mp.slots[3u64].item = si_new(ITEM_EMERALD, 1u32)
+    mp.slots[4u64].item = si_new(ITEM_COPPER, 4u32)
+    mp.slots[5u64].item = si_new(ITEM_LAPIS, 2u32)
+    mp.slots[6u64].item = si_new(ITEM_STONE, 6u32)
+    let bp: Map<u64, u64> = sm_tally(mp)
+    engine_reset(mut eng)
+
+    // 1: stack 2, scroll -1 -> 1 left, 1 moved, cursor empty.
+    assert sm_scroll(mut mp, mut eng, cfg, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert mp.slots[0u64].item.count == 1u32 && mp.slots[27u64].item.count == 1u32 && si_is_empty(mp.carried)
+    // 2: stack 3, scroll -1 -> 2 left, 1 moved, cursor empty.
+    assert sm_scroll(mut mp, mut eng, cfg, 1i32, -1.0f64, false, mut scratch, mut snaps)
+    assert mp.slots[1u64].item.count == 2u32 && mp.slots[28u64].item.count == 1u32 && si_is_empty(mp.carried)
+    // 3: holding 5 diamonds, push 1 from stack of 8 gold -> diamonds restored.
+    mp.carried = si_new(ITEM_DIAMOND, 5u32)
+    let bp_d: Map<u64, u64> = sm_tally(mp)
+    assert sm_scroll(mut mp, mut eng, cfg, 2i32, -1.0f64, false, mut scratch, mut snaps)
+    assert mp.slots[2u64].item.count == 7u32 && mp.slots[27u64].item.count == 2u32
+    assert mp.carried.item == ITEM_DIAMOND && mp.carried.count == 5u32
+    // 4: holding 5 diamonds, push 1 from stack of 1 emerald -> all 5 diamonds restored (LMB, not RMB!).
+    assert sm_scroll(mut mp, mut eng, cfg, 3i32, -1.0f64, false, mut scratch, mut snaps)
+    assert si_is_empty(mp.slots[3u64].item) && mp.slots[29u64].item.count == 1u32
+    assert mp.carried.item == ITEM_DIAMOND && mp.carried.count == 5u32
+    assert_tally_eq(bp_d, sm_tally(mp))
+    // Holding compatible stack is a no-op (still handled = true).
+    mp.carried = si_new(ITEM_COPPER, 2u32)
+    assert sm_scroll(mut mp, mut eng, cfg, 4i32, -1.0f64, false, mut scratch, mut snaps)
+    assert mp.slots[4u64].item.count == 4u32 && mp.carried.count == 2u32
+    mp.carried = si_empty()
+    // 5: stack 4, scroll -2 -> 2 left, 2 moved.
+    assert sm_scroll(mut mp, mut eng, cfg, 4i32, -2.0f64, false, mut scratch, mut snaps)
+    assert mp.slots[4u64].item.count == 2u32 && mp.slots[30u64].item.count == 2u32 && si_is_empty(mp.carried)
+    // 6: stack 2, scroll -2 -> 0 left, 2 moved (LMB pickup).
+    assert sm_scroll(mut mp, mut eng, cfg, 5i32, -2.0f64, false, mut scratch, mut snaps)
+    assert si_is_empty(mp.slots[5u64].item) && mp.slots[31u64].item.count == 2u32 && si_is_empty(mp.carried)
+    // 7: stack 6, scroll -5 -> multi-pass moves all 5, leaving 1.
+    assert sm_scroll(mut mp, mut eng, cfg, 6i32, -5.0f64, false, mut scratch, mut snaps)
+    assert mp.slots[6u64].item.count == 1u32 && mp.slots[32u64].item.count == 5u32 && si_is_empty(mp.carried)
+    assert_tally_eq(bp, sm_tally(mp))
+
+    // Pull edge cases 1..4 (upstream testWheelTweakPullEdgeCases).
+    let ml: SimMenu = sm_chest(3i32, false)
+    ml.slots[0u64].item = si_new(ITEM_GOLD, 2u32)
+    ml.slots[27u64].item = si_new(ITEM_GOLD, 1u32)
+    ml.slots[1u64].item = si_new(ITEM_IRON, 3u32)
+    ml.slots[28u64].item = si_new(ITEM_IRON, 1u32)
+    ml.slots[2u64].item = si_new(ITEM_COPPER, 8u32)
+    ml.slots[29u64].item = si_new(ITEM_COPPER, 1u32)
+    ml.slots[3u64].item = si_new(ITEM_EMERALD, 1u32)
+    ml.slots[30u64].item = si_new(ITEM_EMERALD, 1u32)
+    engine_reset(mut eng)
+
+    assert sm_scroll(mut ml, mut eng, cfg, 27i32, 1.0f64, false, mut scratch, mut snaps)
+    assert ml.slots[0u64].item.count == 1u32 && ml.slots[27u64].item.count == 2u32 && si_is_empty(ml.carried)
+    assert sm_scroll(mut ml, mut eng, cfg, 28i32, 1.0f64, false, mut scratch, mut snaps)
+    assert ml.slots[1u64].item.count == 2u32 && ml.slots[28u64].item.count == 2u32 && si_is_empty(ml.carried)
+    ml.carried = si_new(ITEM_DIAMOND, 5u32)
+    let bl: Map<u64, u64> = sm_tally(ml)
+    assert sm_scroll(mut ml, mut eng, cfg, 29i32, 1.0f64, false, mut scratch, mut snaps)
+    assert ml.slots[2u64].item.count == 7u32 && ml.slots[29u64].item.count == 2u32
+    assert ml.carried.item == ITEM_DIAMOND && ml.carried.count == 5u32
+    assert sm_scroll(mut ml, mut eng, cfg, 30i32, 1.0f64, false, mut scratch, mut snaps)
+    assert si_is_empty(ml.slots[3u64].item) && ml.slots[30u64].item.count == 2u32
+    assert ml.carried.item == ITEM_DIAMOND && ml.carried.count == 5u32
+    assert_tally_eq(bl, sm_tally(ml))
+}
+
+test "upstream_wheel_tweak_with_bundle_and_rmb_bundle_drag" {
+    let cfg: Config = config_default()
+    let eng: TweakEngine = engine_new()
+    let scratch: EngineScratch = engine_scratch_new()
+    let snaps: Vec<SlotSnapshot> = Vec.new<SlotSnapshot>()
+
+    let m: SimMenu = sm_chest(3i32, false)
+    m.slots[0u64].item = si_new(ITEM_GOLD, 8u32)
+    m.slots[1u64].item = si_new(ITEM_EMERALD, 1u32)
+    m.slots[2u64].item = si_new(ITEM_IRON, 1u32)
+    m.slots[29u64].item = si_new(ITEM_IRON, 1u32)
+    m.carried = si_bundle_with(ITEM_STICK, 2u32, 5001u64)
+    let before: Map<u64, u64> = sm_tally(m)
+
+    // Push 1 gold while holding bundle -> bundle stays intact with 2 sticks!
+    assert sm_scroll(mut m, mut eng, cfg, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert m.slots[0u64].item.count == 7u32 && m.slots[27u64].item.count == 1u32
+    assert m.carried.is_bundle && m.carried.inner_item == ITEM_STICK && m.carried.inner_count == 2u32
+
+    // Pull 1 gold while holding bundle.
+    assert sm_scroll(mut m, mut eng, cfg, 27i32, 1.0f64, false, mut scratch, mut snaps)
+    assert m.slots[0u64].item.count == 6u32 && m.slots[27u64].item.count == 2u32
+    assert m.carried.is_bundle && m.carried.inner_count == 2u32
+
+    // Push single emerald while holding bundle (final click must be LMB so bundle isn't emptied!).
+    assert sm_scroll(mut m, mut eng, cfg, 1i32, -1.0f64, false, mut scratch, mut snaps)
+    assert si_is_empty(m.slots[1u64].item) && m.slots[28u64].item.count == 1u32
+    assert m.carried.is_bundle && m.carried.inner_count == 2u32
+
+    // Pull single iron while holding bundle (final click must be LMB!).
+    assert sm_scroll(mut m, mut eng, cfg, 29i32, 1.0f64, false, mut scratch, mut snaps)
+    assert si_is_empty(m.slots[2u64].item) && m.slots[29u64].item.count == 2u32
+    assert m.carried.is_bundle && m.carried.inner_count == 2u32
+    assert_tally_eq(before, sm_tally(m))
+
+    // RMB-drag a bundle across empty slots extracts sticks into slot 10, then places the now-empty bundle into slot 11.
+    sm_press(mut m, mut eng, cfg, 10i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 11i32, .Right, false, mut scratch, mut snaps)
+    sm_release(mut m, mut eng, cfg, 11i32, .Right, mut scratch, mut snaps)
+    assert m.slots[10u64].item.item == ITEM_STICK && m.slots[10u64].item.count == 2u32
+    assert m.slots[11u64].item.is_bundle && m.slots[11u64].item.inner_count == 0u32
+    assert si_is_empty(m.carried)
+    assert_tally_eq(before, sm_tally(m))
+
+    // Non-empty and empty bundles pushed with empty cursor use LMB pickup and LMB deposit (no accidental spill).
+    let m2: SimMenu = sm_chest(3i32, false)
+    m2.slots[0u64].item = si_bundle_with(ITEM_STICK, 3u32, 5002u64)
+    m2.slots[1u64].item = si_bundle_with(ITEM_STICK, 0u32, 5003u64)
+    let b2: Map<u64, u64> = sm_tally(m2)
+    engine_reset(mut eng)
+    assert sm_scroll(mut m2, mut eng, cfg, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert si_is_empty(m2.slots[0u64].item)
+    assert m2.slots[27u64].item.is_bundle && m2.slots[27u64].item.inner_count == 3u32
+    assert si_is_empty(m2.carried)
+    assert sm_scroll(mut m2, mut eng, cfg, 1i32, -1.0f64, false, mut scratch, mut snaps)
+    assert si_is_empty(m2.slots[1u64].item) && m2.slots[28u64].item.is_bundle && si_is_empty(m2.carried)
+    assert_tally_eq(b2, sm_tally(m2))
+}
+
+test "upstream_crafting_output_and_furnace_smelting_preserved" {
+    let cfg: Config = config_default()
+    let eng: TweakEngine = engine_new()
+    let scratch: EngineScratch = engine_scratch_new()
+    let snaps: Vec<SlotSnapshot> = Vec.new<SlotSnapshot>()
+
+    let m: SimMenu = sm_crafting_table()
+    m.slots[1u64].item = si_new(ITEM_OAK_LOG, 10u32)
+    sm_recompute_craft(mut m)
+    assert m.slots[0u64].item.item == ITEM_OAK_PLANKS && m.slots[0u64].item.count == 4u32
+
+    // Pull into crafting output with empty cursor is a no-op (still handled).
+    assert sm_scroll(mut m, mut eng, cfg, 0i32, 1.0f64, false, mut scratch, mut snaps)
+    assert m.slots[1u64].item.count == 10u32
+
+    // 1: Scroll push from crafting output crafts 1 batch (4 planks), leaves cursor empty.
+    assert sm_scroll(mut m, mut eng, cfg, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert m.slots[1u64].item.count == 9u32
+    assert m.slots[10u64].item.item == ITEM_OAK_PLANKS && m.slots[10u64].item.count == 4u32
+    assert si_is_empty(m.carried)
+
+    // 2: Scroll pull from crafting output into compatible player slot.
+    assert sm_scroll(mut m, mut eng, cfg, 10i32, 1.0f64, false, mut scratch, mut snaps)
+    assert m.slots[1u64].item.count == 8u32 && m.slots[10u64].item.count == 8u32
+    assert si_is_empty(m.carried)
+
+    // 3: LMB drag with matching planks over crafting output clicks ONCE (8 + 4 = 12).
+    sm_press(mut m, mut eng, cfg, 10i32, .Left, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut m, mut eng, cfg, 0i32, .Left, false, mut scratch, mut snaps)
+    sm_release(mut m, mut eng, cfg, 0i32, .Left, mut scratch, mut snaps)
+    assert m.slots[1u64].item.count == 7u32 && m.carried.count == 12u32
+
+    // 4: Scroll over crafting output while holding compatible stack pulls 2 batches onto cursor.
+    assert sm_scroll(mut m, mut eng, cfg, 0i32, -2.0f64, false, mut scratch, mut snaps)
+    assert m.slots[1u64].item.count == 5u32 && m.carried.count == 20u32
+
+    // 5: Split batch across partial (62/64) + empty slot, and refuse when inventory cannot fit all 4.
+    let ms: SimMenu = sm_crafting_table()
+    ms.slots[1u64].item = si_new(ITEM_OAK_LOG, 3u32)
+    sm_recompute_craft(mut ms)
+    let i: u64 = 10u64
+    while i < 46u64 {
+        ms.slots[i].item = si_new(ITEM_DIRT, 64u32)
+        i += 1u64
+    }
+    ms.slots[10u64].item = si_new(ITEM_OAK_PLANKS, 62u32)
+    // Only 2 free spaces -> must NOT craft!
+    engine_reset(mut eng)
+    assert sm_scroll(mut ms, mut eng, cfg, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert ms.slots[1u64].item.count == 3u32 && ms.slots[10u64].item.count == 62u32 && si_is_empty(ms.carried)
+    // Free slot 11 -> splits 2 into slot 10 (64) and 2 into slot 11 (2).
+    ms.slots[11u64].item = si_empty()
+    assert sm_scroll(mut ms, mut eng, cfg, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert ms.slots[1u64].item.count == 2u32
+    assert ms.slots[10u64].item.count == 64u32 && ms.slots[11u64].item.count == 2u32 && si_is_empty(ms.carried)
+
+    // 6: Multi-batch push stops cleanly if recipe output changes mid-scroll.
+    let mr: SimMenu = sm_crafting_table()
+    mr.craft_change_after_one = true
+    mr.slots[1u64].item = si_new(ITEM_OAK_LOG, 5u32)
+    sm_recompute_craft(mut mr)
+    engine_reset(mut eng)
+    assert sm_scroll(mut mr, mut eng, cfg, 0i32, -3.0f64, false, mut scratch, mut snaps)
+    assert mr.crafts_done == 1u32 && mr.slots[10u64].item.item == ITEM_OAK_PLANKS && mr.slots[10u64].item.count == 4u32
+
+    // 7: Furnace smelting progress preserved on both push and pull (including multi-pass push -5 from 6).
+    let mf: SimMenu = sm_furnace()
+    mf.slots[0u64].item = si_new(ITEM_RAW_IRON, 8u32)
+    mf.slots[1u64].item = si_new(ITEM_COAL, 10u32)
+    mf.furnace_cook_progress = 190u32
+    engine_reset(mut eng)
+    assert sm_scroll(mut mf, mut eng, cfg, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert mf.slots[0u64].item.count == 7u32 && mf.slots[3u64].item.count == 1u32
+    assert mf.furnace_cook_progress == 190u32 && mf.furnace_reset_count == 0u32
+    assert sm_scroll(mut mf, mut eng, cfg, 3i32, 1.0f64, false, mut scratch, mut snaps)
+    assert mf.slots[0u64].item.count == 6u32 && mf.slots[3u64].item.count == 2u32
+    assert mf.furnace_cook_progress == 190u32 && mf.furnace_reset_count == 0u32
+    assert sm_scroll(mut mf, mut eng, cfg, 0i32, -5.0f64, false, mut scratch, mut snaps)
+    assert mf.slots[0u64].item.count == 1u32 && mf.slots[3u64].item.count == 7u32
+    assert mf.furnace_cook_progress == 190u32 && mf.furnace_reset_count == 0u32
+
+    // Pushing from furnace fuel while holding non-fuel stone is rejected cleanly.
+    mf.carried = si_new(ITEM_STONE, 1u32)
+    assert sm_scroll(mut mf, mut eng, cfg, 1i32, -1.0f64, false, mut scratch, mut snaps)
+    assert mf.slots[1u64].item.count == 10u32 && mf.carried.item == ITEM_STONE
+}
+
+test "wheel_directions_search_order_scaling_fractional_and_special_screens" {
+    let eng: TweakEngine = engine_new()
+    let scratch: EngineScratch = engine_scratch_new()
+    let snaps: Vec<SlotSnapshot> = Vec.new<SlotSnapshot>()
+
+    // Search order: FirstToLast vs LastToFirst.
+    let m: SimMenu = sm_chest(3i32, false)
+    m.slots[0u64].item = si_new(ITEM_GOLD, 5u32)
+    m.slots[10u64].item = si_new(ITEM_GOLD, 5u32)
+    m.slots[27u64].item = si_new(ITEM_GOLD, 1u32)
+    let cfg_last: Config = config_default()
+    let cfg_first: Config = Config { wheel_search_order: .FirstToLast, ..config_default() }
+    assert sm_scroll(mut m, mut eng, cfg_last, 27i32, 1.0f64, false, mut scratch, mut snaps)
+    assert m.slots[10u64].item.count == 4u32 && m.slots[0u64].item.count == 5u32
+    assert sm_scroll(mut m, mut eng, cfg_first, 27i32, 1.0f64, false, mut scratch, mut snaps)
+    assert m.slots[0u64].item.count == 4u32 && m.slots[10u64].item.count == 4u32
+
+    // All 4 scroll directions with chest ABOVE player (slot 0 y=18, slot 27 y=86).
+    let (_meta_a, _c_a): (ScreenMeta, StackSnapshot) = sm_snapshot(m, mut snaps)
+    let chest_s: SlotSnapshot = snaps[0u64]
+    let player_s: SlotSnapshot = snaps[27u64]
+    assert !other_inventory_is_above(chest_s, snaps.view_of())
+    assert other_inventory_is_above(player_s, snaps.view_of())
+    assert resolve_scroll_push(-1i32, .Normal, chest_s, snaps.view_of())
+    assert !resolve_scroll_push(-1i32, .Inverted, chest_s, snaps.view_of())
+    assert resolve_scroll_push(-1i32, .InventoryPositionAware, chest_s, snaps.view_of())
+    assert resolve_scroll_push(1i32, .InventoryPositionAware, player_s, snaps.view_of())
+    assert !resolve_scroll_push(-1i32, .InventoryPositionAwareInverted, chest_s, snaps.view_of())
+    assert !resolve_scroll_push(1i32, .InventoryPositionAwareInverted, player_s, snaps.view_of())
+
+    // Chest BELOW player flips position-aware direction.
+    let mb: SimMenu = sm_chest(3i32, true)
+    let (_meta_b, _c_b): (ScreenMeta, StackSnapshot) = sm_snapshot(mb, mut snaps)
+    assert other_inventory_is_above(snaps[0u64], snaps.view_of())
+    assert !other_inventory_is_above(snaps[27u64], snaps.view_of())
+    assert resolve_scroll_push(1i32, .InventoryPositionAware, snaps[0u64], snaps.view_of())
+
+    // Fractional scroll accumulation + sign-reversal reset + AlwaysOne + NaN/Inf/huge.
+    let mf: SimMenu = sm_chest(3i32, false)
+    mf.slots[0u64].item = si_new(ITEM_IRON, 10u32)
+    engine_reset(mut eng)
+    assert sm_scroll(mut mf, mut eng, cfg_last, 0i32, -0.4f64, false, mut scratch, mut snaps)
+    assert mf.slots[0u64].item.count == 10u32
+    assert sm_scroll(mut mf, mut eng, cfg_last, 0i32, -0.4f64, false, mut scratch, mut snaps)
+    assert mf.slots[0u64].item.count == 10u32
+    // Sign flip discards -0.8.
+    assert sm_scroll(mut mf, mut eng, cfg_last, 0i32, 0.3f64, false, mut scratch, mut snaps)
+    assert mf.slots[0u64].item.count == 10u32
+    // Now -0.6 + -0.6 = -1.2 -> moves 1, leaves ~-0.2.
+    assert sm_scroll(mut mf, mut eng, cfg_last, 0i32, -0.6f64, false, mut scratch, mut snaps)
+    assert sm_scroll(mut mf, mut eng, cfg_last, 0i32, -0.6f64, false, mut scratch, mut snaps)
+    assert mf.slots[0u64].item.count == 9u32
+    // Non-finite never poisons accumulator or traps.
+    assert sm_scroll(mut mf, mut eng, cfg_last, 0i32, std.f64.NAN, false, mut scratch, mut snaps)
+    assert sm_scroll(mut mf, mut eng, cfg_last, 0i32, std.f64.INFINITY, false, mut scratch, mut snaps)
+    assert sm_scroll(mut mf, mut eng, cfg_last, 0i32, 0.0f64 - std.f64.INFINITY, false, mut scratch, mut snaps)
+    assert mf.slots[0u64].item.count == 9u32
+    // AlwaysOne clamps -9.0 to -1.
+    let cfg_one: Config = Config { scroll_item_scaling: .AlwaysOne, ..config_default() }
+    assert sm_scroll(mut mf, mut eng, cfg_one, 0i32, -9.0f64, false, mut scratch, mut snaps)
+    assert mf.slots[0u64].item.count == 8u32
+    // Huge finite -1e30 clamps cleanly and moves remaining 8 without leaving 1e30 buffered.
+    assert sm_scroll(mut mf, mut eng, cfg_last, 0i32, -1.0e30f64, false, mut scratch, mut snaps)
+    assert si_is_empty(mf.slots[0u64].item) && mf.slots[27u64].item.count == 10u32
+    assert eng.accumulated_scroll_delta == 0.0f64
+    // Consumed-by-screen scroll is ignored.
+    assert !sm_scroll(mut mf, mut eng, cfg_last, 27i32, -1.0f64, true, mut scratch, mut snaps)
+    assert mf.slots[27u64].item.count == 10u32
+    // Empty valid slot still returns handled = true; NO_SLOT returns false.
+    assert sm_scroll(mut mf, mut eng, cfg_last, 5i32, -1.0f64, false, mut scratch, mut snaps)
+    assert !sm_scroll(mut mf, mut eng, cfg_last, NO_SLOT, -1.0f64, false, mut scratch, mut snaps)
+
+    // Creative inventory: picker (0..8) and destroy slot (45) are ignored; player slots (9..44) work!
+    let mc: SimMenu = sm_creative()
+    mc.carried = si_new(ITEM_STONE, 10u32)
+    engine_reset(mut eng)
+    assert !sm_scroll(mut mc, mut eng, cfg_last, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert !sm_scroll(mut mc, mut eng, cfg_last, 45i32, -1.0f64, false, mut scratch, mut snaps)
+    sm_press(mut mc, mut eng, cfg_last, 9i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut mc, mut eng, cfg_last, 0i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut mc, mut eng, cfg_last, 45i32, .Right, false, mut scratch, mut snaps)
+    let _ = sm_drag(mut mc, mut eng, cfg_last, 10i32, .Right, false, mut scratch, mut snaps)
+    sm_release(mut mc, mut eng, cfg_last, 10i32, .Right, mut scratch, mut snaps)
+    assert mc.slots[9u64].item.count == 1u32 && mc.slots[10u64].item.count == 1u32 && mc.carried.count == 8u32
+
+    // Workstation result slots (anvil/grindstone/stonecutter/loom/merchant) + crafter NonInteractiveResultSlot
+    // + MarrowScreen opt-out flags + ghost/ignored slots.
+    let mw: SimMenu = sm_chest(1i32, false)
+    mw.is_marrow_screen = true
+    mw.slots[0u64].section = .Result
+    mw.slots[0u64].is_result = true
+    mw.slots[0u64].rule = .None
+    mw.slots[0u64].may_pickup = false // e.g. anvil without enough XP
+    mw.slots[0u64].item = si_new(ITEM_HELMET, 1u32)
+    mw.slots[1u64].section = .Result
+    mw.slots[1u64].non_interactive = true // crafter preview
+    mw.slots[1u64].item = si_new(ITEM_OAK_PLANKS, 4u32)
+    mw.slots[2u64].ignored = true // ghost/filter slot
+    mw.slots[2u64].item = si_new(ITEM_STONE, 1u32)
+    mw.slots[3u64].item = si_new(ITEM_GOLD, 5u32)
+    engine_reset(mut eng)
+    assert sm_scroll(mut mw, mut eng, cfg_last, 0i32, -1.0f64, false, mut scratch, mut snaps)
+    assert mw.slots[0u64].item.count == 1u32
+    assert !sm_scroll(mut mw, mut eng, cfg_last, 1i32, -1.0f64, false, mut scratch, mut snaps)
+    assert !sm_scroll(mut mw, mut eng, cfg_last, 2i32, -1.0f64, false, mut scratch, mut snaps)
+    mw.disable_wheel = true
+    assert !sm_scroll(mut mw, mut eng, cfg_last, 3i32, -1.0f64, false, mut scratch, mut snaps)
+    assert mw.slots[3u64].item.count == 5u32
+    mw.disable_wheel = false
+    mw.disable_tweaks = true
+    assert !sm_scroll(mut mw, mut eng, cfg_last, 3i32, -1.0f64, false, mut scratch, mut snaps)
+    assert mw.slots[3u64].item.count == 5u32
+
+    // Screen reopen with same container_id == 0 but new screen_gen resets drag flags and accumulator.
+    let mpi: SimMenu = sm_player_inventory()
+    mpi.carried = si_new(ITEM_STONE, 10u32)
+    engine_reset(mut eng)
+    sm_press(mut mpi, mut eng, cfg_last, 9i32, .Right, false, mut scratch, mut snaps)
+    assert eng.can_do_rmb_drag
+    mpi.screen_gen = 2u64
+    let d_out: TweakOutcome = sm_drag(mut mpi, mut eng, cfg_last, 10i32, .Right, false, mut scratch, mut snaps)
+    assert d_out.screen_changed && d_out.reload_config && !eng.can_do_rmb_drag
+    assert si_is_empty(mpi.slots[9u64].item) && si_is_empty(mpi.slots[10u64].item)
+
+    // Adversarial host that ignores every menu_click must still terminate cleanly.
+    let mad: SimMenu = sm_chest(3i32, false)
+    mad.ignore_clicks = true
+    mad.slots[0u64].item = si_new(ITEM_GOLD, 64u32)
+    mad.slots[27u64].item = si_new(ITEM_GOLD, 1u32)
+    engine_reset(mut eng)
+    assert sm_scroll(mut mad, mut eng, cfg_last, 0i32, -64.0f64, false, mut scratch, mut snaps)
+    assert sm_scroll(mut mad, mut eng, cfg_last, 27i32, 64.0f64, false, mut scratch, mut snaps)
+    assert !engine_has_pending(eng)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn et_zero_alloc_engine_probe(
+    mut eng: TweakEngine,
+    cfg: Config,
+    screen: ScreenMeta,
+    slots: [SlotSnapshot],
+    carried: StackSnapshot,
+    mut scratch: EngineScratch,
+) -> u32 {
+    let o1: TweakOutcome = engine_on_mouse_clicked(mut eng, cfg, screen, slots, carried, .Right, mut scratch)
+    let s2: ScreenMeta = ScreenMeta { hovered_slot: 1i32, ..screen }
+    let o2: TweakOutcome = engine_on_mouse_drag(mut eng, cfg, s2, slots, carried, .Right, false, mut scratch)
+    let o3: TweakOutcome = engine_on_mouse_released(mut eng, s2, .Right, mut scratch)
+    let o4: TweakOutcome = engine_on_mouse_scrolled(mut eng, cfg, screen, slots, stack_snapshot_empty(), -2.0f64, false, mut scratch)
+    let o5: TweakOutcome = engine_step_pending(mut eng, cfg, screen, slots, carried, mut scratch)
+    o1.action_count + o2.action_count + o3.action_count + o4.action_count + o5.action_count
+}
+
+test "engine_hot_paths_zero_heap_allocs" {
+    let cfg: Config = config_default()
+    let eng: TweakEngine = engine_new()
+    let scratch: EngineScratch = engine_scratch_new()
+    let m: SimMenu = sm_chest(6i32, false)
+    m.slots[0u64].item = si_new(ITEM_GOLD, 16u32)
+    m.carried = si_new(ITEM_GOLD, 8u32)
+    m.hovered = 0i32
+    let snaps: Vec<SlotSnapshot> = Vec.new<SlotSnapshot>()
+    let (meta, carried): (ScreenMeta, StackSnapshot) = sm_snapshot(m, mut snaps)
+    let total: u32 = et_zero_alloc_engine_probe(mut eng, cfg, meta, snaps.view_of(), carried, mut scratch)
+    assert total > 0u32
+}
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn rng_item(mut seed: u64, allow_bundle: bool) -> SimItem {
+    let pick: u64 = rng_next(mut seed) % (if allow_bundle { 8u64 } else { 7u64 })
+    let cnt_raw: u32 = ((rng_next(mut seed) % 64u64) + 1u64).to_u32()
+    match pick {
+        0u64 => si_new(ITEM_STONE, cnt_raw),
+        1u64 => si_meta(ITEM_STONE, 4242u64, cnt_raw, 64u32), // named/enchanted stone
+        2u64 => si_new(ITEM_COAL, cnt_raw),
+        3u64 => si_new(ITEM_PEARL, ((cnt_raw - 1u32) % 16u32) + 1u32),
+        4u64 => si_new(ITEM_HELMET, 1u32),
+        5u64 => si_new(ITEM_POTION, 1u32),
+        6u64 => si_new(ITEM_OAK_LOG, ((cnt_raw - 1u32) % 12u32) + 1u32),
+        _ => {
+            let inner_n: u32 = (rng_next(mut seed) % 5u64).to_u32()
+            si_bundle_with(ITEM_STICK, inner_n, 9000u64 + (rng_next(mut seed) % 3u64))
+        },
+    }
+}
+
+test "property_randomized_conservation_across_menus_and_escape" {
+    let seed: u64 = 0x6D6F_7573_6574_776Bu64
+    let scratch: EngineScratch = engine_scratch_new()
+    let snaps: Vec<SlotSnapshot> = Vec.new<SlotSnapshot>()
+
+    let trial: u32 = 0u32
+    while trial < 250u32 {
+        let kind: u64 = rng_next(mut seed) % 6u64
+        let m: SimMenu = match kind {
+            0u64 => sm_chest(3i32, (rng_next(mut seed) & 1u64) != 0u64),
+            1u64 => sm_chest(6i32, false),
+            2u64 => sm_furnace(),
+            3u64 => sm_player_inventory(),
+            4u64 => sm_crafting_table(),
+            _ => sm_creative(),
+        }
+        if kind == 2u64 {
+            m.slots[0u64].item = si_new(ITEM_RAW_IRON, 16u32)
+            m.slots[1u64].item = si_new(ITEM_COAL, 16u32)
+            m.slots[2u64].item = si_new(ITEM_IRON, 4u32)
+        }
+        let cfg: Config = Config {
+            rmb_tweak: (rng_next(mut seed) % 4u64) != 0u64
+            lmb_tweak_with_item: (rng_next(mut seed) % 4u64) != 0u64
+            lmb_tweak_without_item: (rng_next(mut seed) % 4u64) != 0u64
+            wheel_tweak: (rng_next(mut seed) % 4u64) != 0u64
+            wheel_search_order: wheel_search_order_from_id((rng_next(mut seed) % 2u64).to_i32())
+            wheel_scroll_direction: wheel_scroll_direction_from_id((rng_next(mut seed) % 4u64).to_i32())
+            scroll_item_scaling: scroll_item_scaling_from_id((rng_next(mut seed) % 2u64).to_i32())
+            debug: false
+        }
+
+        // Populate random slots (skip crafting/result/destroy/picker).
+        let si: u64 = 0u64
+        while si < m.slots.len() {
+            let sl: SimSlot = m.slots[si]
+            if !sl.is_result && !sl.destroy_item && !sl.creative_picker && !sl.non_interactive {
+                if (rng_next(mut seed) % 3u64) == 0u64 {
+                    let cand: SimItem = rng_item(mut seed, true)
+                    if ss_may_place(sl, cand) && cand.count <= ss_max_for(sl, cand) {
+                        m.slots[si].item = cand
+                    }
+                }
+            }
+            si += 1u64
+        }
+        if (rng_next(mut seed) % 3u64) == 0u64 {
+            m.carried = rng_item(mut seed, true)
+        }
+        sm_recompute_craft(mut m)
+
+        let before: Map<u64, u64> = sm_tally(m)
+        let eng: TweakEngine = engine_new()
+        let n_slots: u64 = m.slots.len()
+
+        let step: u32 = 0u32
+        while step < 40u32 {
+            let op: u64 = rng_next(mut seed) % 6u64
+            let slot_pick: u64 = rng_next(mut seed) % (n_slots + 1u64)
+            let slot: i32 = if slot_pick == n_slots { NO_SLOT } else { slot_pick.to_i32() }
+            let btn: MouseButton = if (rng_next(mut seed) & 1u64) == 0u64 { .Left } else { .Right }
+            let shift: bool = (rng_next(mut seed) & 1u64) != 0u64
+            match op {
+                0u64 => sm_press(mut m, mut eng, cfg, slot, btn, shift, mut scratch, mut snaps),
+                1u64 => { let _ = sm_drag(mut m, mut eng, cfg, slot, btn, shift, mut scratch, mut snaps) },
+                2u64 => { let _ = sm_drag(mut m, mut eng, cfg, slot, btn, shift, mut scratch, mut snaps) },
+                3u64 => sm_release(mut m, mut eng, cfg, slot, btn, mut scratch, mut snaps),
+                4u64 => {
+                    let raw_d: i32 = (rng_next(mut seed) % 17u64).to_i32() - 8i32
+                    let delta: f64 = raw_d.to_f64() * 0.5f64
+                    let consumed: bool = (rng_next(mut seed) % 8u64) == 0u64
+                    let _ = sm_scroll(mut m, mut eng, cfg, slot, delta, consumed, mut scratch, mut snaps)
+                },
+                _ => {
+                    // Mid-drag Escape close + refund + reopen.
+                    if (rng_next(mut seed) % 4u64) == 0u64 {
+                        sm_escape_close(mut m, mut eng)
+                    }
+                },
+            }
+            step += 1u32
+        }
+
+        // Final Escape close refunds any carried stack cleanly.
+        sm_escape_close(mut m, mut eng)
+        assert si_is_empty(m.carried)
+        assert !engine_has_pending(eng)
+
+        // Account for exact 1 oak_log -> 4 oak_planks crafting operations.
+        let expected: Map<u64, u64> = before
+        if m.crafts_done > 0u32 {
+            let log_k: u64 = (ITEM_OAK_LOG << 32u64) ^ (ITEM_OAK_LOG * 1000u64)
+            let plk_k: u64 = (ITEM_OAK_PLANKS << 32u64) ^ (ITEM_OAK_PLANKS * 1000u64)
+            let logs_before: u64 = expected.lookup(log_k) ?? 0u64
+            assert logs_before >= m.crafts_done.to_u64()
+            expected.insert(log_k, logs_before - m.crafts_done.to_u64())
+            let plk_before: u64 = expected.lookup(plk_k) ?? 0u64
+            expected.insert(plk_k, plk_before + m.crafts_done.to_u64() * 4u64)
+        }
+        assert_tally_eq(expected, sm_tally(m))
+        trial += 1u32
+    }
+}

@@ -1,0 +1,409 @@
+namespace mousetweaks
+
+// Unofficial Marrow port of YaLTeR/MouseTweaks (BSD-3-Clause) for Minecraft 26.4.1.
+//
+// Client-only mod entrypoint. Live state is boxed behind `std.Box<LiveState>`
+// inside `marrow.StateLease` so hook stack frames stay tiny on the 1 MiB
+// Windows JVM render thread.
+//
+// Note on live container-screen hook wiring (SDK 0.3.6):
+// The full Mouse Tweaks state machine (`engine.blood`), config persistence
+// (`config.blood`), `/mousetweaks` client command, and native `ConfigScreen`
+// (`config_screen.blood`) are complete. Live vanilla `AbstractContainerScreen`
+// and `MarrowScreen` gesture dispatch intentionally stays inactive until Marrow
+// core exposes hovered-slot/slot-rect/slot-flag metadata, exact component
+// equality for menu and carried stacks, typed screen mouse drag/post-scroll
+// events, quick-craft cancellation, and synchronous `slotClicked` routing
+// (see `PARITY.md`, GAP-1..GAP-6). No hardcoded pixel tables or uncancelled
+// drag workarounds are used.
+
+/// Maximum client ticks to wait for `ChatScreen` to close after `/mousetweaks` before dropping the open request.
+pub const PENDING_OPEN_TIMEOUT_TICKS: u8 = 20u8
+
+/// Parsed `/mousetweaks` client subcommand.
+@derive(Copy, Eq)
+pub enum ClientCmd {
+    /// Not a `/mousetweaks` command; pass through to vanilla/server.
+    Ignore
+    /// Open the Mouse Tweaks options screen (`/mousetweaks` or `/mousetweaks config`).
+    OpenConfig
+    /// Reload configuration from `config/mousetweaks.bcfg`.
+    Reload
+    /// Reset all options to upstream defaults and save.
+    Reset
+    /// Log the current option values.
+    Status
+    /// Log brief command usage.
+    Help
+}
+
+/// Boxed, session-only runtime state anchored in `marrow.StateLease<std.Box<LiveState>>`.
+pub struct LiveState {
+    /// Active cached configuration.
+    pub config: Config
+    /// `true` when `config` has unsaved in-memory edits.
+    pub config_dirty: bool
+    /// Cached localized UI strings for `ConfigScreen`.
+    pub labels: ConfigLabels
+    /// `true` while this mod owns the open `CONFIG_SCREEN_ID` local screen (never persisted).
+    pub config_screen_open: bool
+    /// Countdown ticks to open `CONFIG_SCREEN_ID` once `ChatScreen` finishes closing (never persisted).
+    pub pending_open_ticks: u8
+    /// Last observed open vanilla menu `container_id` (for reset tracking).
+    pub last_menu_open: bool
+    /// Last observed `container_id` when `last_menu_open` is `true`.
+    pub last_container_id: i32
+    /// Pure Mouse Tweaks gesture state machine.
+    pub engine: TweakEngine
+    /// Pre-allocated scratch buffers reused across all gesture steps.
+    pub scratch: EngineScratch
+}
+
+/// Constructs a fresh `LiveState` with default config, default labels, and idle engine.
+pub fn live_state_new() -> LiveState {
+    LiveState {
+        config: config_default()
+        config_dirty: false
+        labels: config_labels_default()
+        config_screen_open: false
+        pending_open_ticks: 0u8
+        last_menu_open: false
+        last_container_id: 0i32
+        engine: engine_new()
+        scratch: engine_scratch_new()
+    }
+}
+
+priv fn claim_live_state() -> Option<marrow.StateLease<std.Box<LiveState>>> needs { marrow.Core } {
+    marrow.state_claim<std.Box<LiveState>>(|| std.Box.new<LiveState>(live_state_new()))
+}
+
+/// Parses a client command string (without a leading `/`) into a `ClientCmd`.
+@budget(max_heap_allocs: 0)
+pub fn parse_client_command(text: str) -> ClientCmd {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    let lo: u64 = 0u64
+    while lo < n && (raw[lo] == ' ' || raw[lo] == '\t') {
+        lo += 1u64
+    }
+    let hi: u64 = n
+    while hi > lo && (raw[hi - 1u64] == ' ' || raw[hi - 1u64] == '\t' || raw[hi - 1u64] == '\r' || raw[hi - 1u64] == '\n') {
+        hi -= 1u64
+    }
+    let prefix: [u8] = "mousetweaks"
+    let plen: u64 = prefix.len()
+    if hi - lo < plen {
+        return .Ignore
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        let c: u8 = raw[lo + i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != prefix[i] {
+            return .Ignore
+        }
+        i += 1u64
+    }
+    let after: u64 = lo + plen
+    if after == hi {
+        return .OpenConfig
+    }
+    if raw[after] != ' ' && raw[after] != '\t' {
+        return .Ignore
+    }
+    while after < hi && (raw[after] == ' ' || raw[after] == '\t') {
+        after += 1u64
+    }
+    if after == hi || cmd_eq_ci(raw, after, hi, "config") || cmd_eq_ci(raw, after, hi, "options") {
+        .OpenConfig
+    } else if cmd_eq_ci(raw, after, hi, "reload") {
+        .Reload
+    } else if cmd_eq_ci(raw, after, hi, "reset") {
+        .Reset
+    } else if cmd_eq_ci(raw, after, hi, "status") {
+        .Status
+    } else {
+        .Help
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cmd_eq_ci(raw: [u8], from: u64, to: u64, lower: str) -> bool {
+    let tb: [u8] = lower
+    if to < from || (to - from) != tb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tb.len() {
+        let c: u8 = raw[from + i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != tb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Logs `msg` at `Info` level only when `cfg.debug` is enabled (matches upstream `Logger.DebugLog`).
+pub fn debug_log(cfg: Config, msg: str) needs { marrow.Core } {
+    if cfg.debug {
+        marrow.Core.log(.Info, msg)
+    }
+}
+
+/// Submits `actions[0..count]` in FIFO order to `marrow.MenuWrite.menu_click` for `container_id`.
+///
+/// Stops at the first rejected call and returns the number of accepted clicks.
+pub fn dispatch_slot_clicks(
+    container_id: i32,
+    actions: [SlotClick],
+    count: u32,
+) -> u32 needs { marrow.MenuWrite } {
+    let lim: u64 = if count.to_u64() < actions.len() { count.to_u64() } else { actions.len() }
+    let sent: u32 = 0u32
+    let i: u64 = 0u64
+    while i < lim {
+        let c: SlotClick = actions[i]
+        if c.slot < 0i32 {
+            break
+        }
+        let ok: bool = marrow.MenuWrite.menu_click(
+            container_id,
+            c.slot,
+            mouse_button_value(c.button),
+            slot_click_kind(c),
+        )
+        if !ok {
+            break
+        }
+        sent += 1u32
+        i += 1u64
+    }
+    sent
+}
+
+priv fn try_open_config_screen(mut st: LiveState) -> bool needs { marrow.Ui, marrow.Save, marrow.Assets } {
+    if st.config_screen_open && marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32() {
+        st.pending_open_ticks = 0u8
+        return true
+    }
+    if marrow.Ui.gui_screen_open() {
+        return false
+    }
+    if !marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+        return false
+    }
+    // Match upstream ConfigScreen.init(): reload config when opening the options screen.
+    st.config = config_load()
+    st.config_dirty = false
+    st.labels = config_labels_load()
+    st.config_screen_open = true
+    st.pending_open_ticks = 0u8
+    engine_cancel_gesture(mut st.engine)
+    true
+}
+
+priv fn close_config_screen_and_save(mut st: LiveState, call_close: bool) needs { marrow.Ui, marrow.Save } {
+    // Match upstream ConfigScreen.removed(): persist config on close.
+    config_save(st.config)
+    st.config_dirty = false
+    st.config_screen_open = false
+    st.pending_open_ticks = 0u8
+    if call_close && marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32() {
+        let _: bool = marrow.Ui.close_local_screen()
+    }
+}
+
+/// Initializes Mouse Tweaks state, loads or creates `config/mousetweaks.bcfg`, and caches labels.
+pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Assets } {
+    let .Some(lease) = claim_live_state() else {
+        return
+    }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].config = config_load_or_init()
+    sl[0u64].config_dirty = false
+    sl[0u64].labels = config_labels_load()
+    sl[0u64].config_screen_open = false
+    sl[0u64].pending_open_ticks = 0u8
+    sl[0u64].last_menu_open = false
+    sl[0u64].last_container_id = 0i32
+    engine_reset(mut sl[0u64].engine)
+    marrow.Core.log(.Info, "Initialized.")
+}
+
+/// Flushes unsaved config, clears session-only UI and drag state, and drops the persistent state box.
+pub fn on_shutdown() needs { marrow.Core, marrow.Save, marrow.Ui } {
+    match marrow.state_try_claim<std.Box<LiveState>>() {
+        .Ready { lease } => {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            if sl[0u64].config_screen_open {
+                close_config_screen_and_save(mut sl[0u64], true)
+            } else if sl[0u64].config_dirty {
+                config_save(sl[0u64].config)
+                sl[0u64].config_dirty = false
+            }
+            sl[0u64].pending_open_ticks = 0u8
+            sl[0u64].last_menu_open = false
+            sl[0u64].last_container_id = 0i32
+            engine_reset(mut sl[0u64].engine)
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        },
+        .Missing => {},
+        .Busy => {},
+    }
+    marrow.state_drop<std.Box<LiveState>>()
+}
+
+/// Reloads configuration and localized labels when Marrow signals a live config reload.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets } {
+    let .Some(lease) = claim_live_state() else {
+        return
+    }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].config = config_load()
+    sl[0u64].config_dirty = false
+    sl[0u64].labels = config_labels_load()
+    debug_log(sl[0u64].config, "Reloaded configuration.")
+}
+
+/// Handles the client-side `/mousetweaks` command (`config`, `reload`, `reset`, `status`, `help`).
+pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Assets } {
+    let ev: marrow.CommandEvent = marrow.current_command_event()
+    let cmd: ClientCmd = parse_client_command(ev.text)
+    if cmd == .Ignore {
+        return
+    }
+    marrow.Core.cancel_event()
+
+    let .Some(lease) = claim_live_state() else {
+        return
+    }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    match cmd {
+        .Ignore => {},
+        .OpenConfig => {
+            if !try_open_config_screen(mut sl[0u64]) {
+                // `ChatScreen` is usually still open while `sendCommand` runs; open once it closes.
+                sl[0u64].pending_open_ticks = PENDING_OPEN_TIMEOUT_TICKS
+            }
+        },
+        .Reload => {
+            sl[0u64].config = config_load()
+            sl[0u64].config_dirty = false
+            sl[0u64].labels = config_labels_load()
+            marrow.Core.log(.Info, "Reloaded config: ${config_summary(sl[0u64].config)}")
+        },
+        .Reset => {
+            sl[0u64].config = config_default()
+            config_save(sl[0u64].config)
+            sl[0u64].config_dirty = false
+            marrow.Core.log(.Info, "Reset config to defaults.")
+        },
+        .Status => {
+            marrow.Core.log(.Info, "Config: ${config_summary(sl[0u64].config)}")
+        },
+        .Help => {
+            marrow.Core.log(.Info, "Usage: /mousetweaks [config|reload|reset|status|help]")
+        },
+    }
+}
+
+/// Processes deferred `/mousetweaks` screen opens, detects external screen closes, and resets engine state on menu close.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Assets } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+        return
+    }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    if sl[0u64].config_screen_open {
+        let still_ours: bool = marrow.Ui.gui_screen_open()
+            && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+        if !still_ours {
+            close_config_screen_and_save(mut sl[0u64], false)
+        }
+    } else if sl[0u64].pending_open_ticks > 0u8 {
+        if !try_open_config_screen(mut sl[0u64]) {
+            sl[0u64].pending_open_ticks -= 1u8
+        }
+    }
+
+    match marrow.Ui.menu_info() {
+        .None => {
+            if sl[0u64].last_menu_open || sl[0u64].engine.has_screen {
+                sl[0u64].last_menu_open = false
+                sl[0u64].last_container_id = 0i32
+                engine_reset(mut sl[0u64].engine)
+            }
+        },
+        .Some(info) => {
+            if !sl[0u64].last_menu_open || sl[0u64].last_container_id != info.container_id {
+                sl[0u64].last_menu_open = true
+                sl[0u64].last_container_id = info.container_id
+                engine_cancel_gesture(mut sl[0u64].engine)
+            }
+        },
+    }
+}
+
+/// Handles `Escape` to save and close the options screen or cancel an in-flight container drag.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+        return
+    }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    let esc: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+        || marrow.Input.key_down(marrow.KEY_ESCAPE)
+    if !esc {
+        return
+    }
+
+    if sl[0u64].config_screen_open
+        && marrow.Ui.gui_screen_open()
+        && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+    {
+        close_config_screen_and_save(mut sl[0u64], true)
+        marrow.Core.cancel_event()
+        return
+    }
+
+    if sl[0u64].engine.has_screen {
+        engine_cancel_gesture(mut sl[0u64].engine)
+    }
+}
+
+/// Renders the `Mouse Tweaks Options` screen exclusively while `CONFIG_SCREEN_ID` is open and owned by this mod.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+        return
+    }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    if !sl[0u64].config_screen_open {
+        return
+    }
+    if !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32() {
+        close_config_screen_and_save(mut sl[0u64], false)
+        return
+    }
+
+    let cfg: Config = sl[0u64].config
+    let res: ConfigScreenResult = render_config_screen(mut cfg, sl[0u64].labels)
+    sl[0u64].config = cfg
+    if res.changed {
+        config_save(sl[0u64].config)
+        sl[0u64].config_dirty = false
+    }
+    if res.close_requested {
+        close_config_screen_and_save(mut sl[0u64], true)
+    }
+}
