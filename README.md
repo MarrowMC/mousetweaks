@@ -12,12 +12,7 @@ This project is not made by, endorsed by, or affiliated with Ivan Molodetskikh
 ## Requirements
 
 - **Minecraft:** Java Edition `26.4.1` (standalone vanilla, client-side only)
-- **Marrow:** `v0.3.7+` (post-`v0.3.6` `main` `8dd052c4` or newer, providing
-  `HOOK_SCREEN_MOUSE` and container-screen introspection,
-  `SDK_SCHEMA_HASH = 0x5FFF3E4893EE68DA`). `marrow.blood` declares
-  `sdk: "^0.3.6"` while `main` still reports `0.3.6` ahead of the `v0.3.7`
-  patch release; older `v0.3.6` runtimes fail closed on `SDK_SCHEMA_HASH` and
-  `.ScreenMouse`.
+- **Marrow:** `v0.3.8+` (`sdk: "^0.3.8"`, verified on `v0.3.9`).
 
 ## Features
 
@@ -44,7 +39,8 @@ This project is not made by, endorsed by, or affiliated with Ivan Molodetskikh
   offhand, Creative inventory (tabs, search, and Destroy Item slot), and
   `MarrowScreen` `Ui.slot_ex` menus (including `MENU_SCREEN_FLAG_DISABLE_TWEAKS`
   and `MENU_SCREEN_FLAG_DISABLE_WHEEL` opt-outs).
-- **Options Screen:** Run `/mousetweaks` in chat to open the native
+- **Options Screen:** Click **Configure** in Mod Menu (from the Title Screen
+  or Pause Menu) or run `/mousetweaks` in chat to open the native
   Minecraft-styled options screen with live-applied toggles and hover tooltips.
 
 ## Client Commands

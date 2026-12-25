@@ -463,6 +463,18 @@ priv fn step_marrow_screen_pending(mut st: LiveState) needs { marrow.Core, marro
     apply_tweak_outcome(mut st, screen, out, false)
 }
 
+priv fn activate_config_screen(mut st: LiveState) needs { marrow.Save, marrow.Assets } {
+    // Match upstream ConfigScreen.init(): reload config when opening the options screen.
+    st.config = config_load()
+    st.config_dirty = false
+    st.labels = config_labels_load()
+    st.config_screen_open = true
+    st.pending_open_ticks = 0u8
+    st.marrow_pending_active = false
+    st.marrow_pending_wait_frames = 0u32
+    engine_cancel_gesture(mut st.engine)
+}
+
 priv fn try_open_config_screen(mut st: LiveState) -> bool needs { marrow.Ui, marrow.Save, marrow.Assets } {
     if st.config_screen_open && marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32() {
         st.pending_open_ticks = 0u8
@@ -474,15 +486,22 @@ priv fn try_open_config_screen(mut st: LiveState) -> bool needs { marrow.Ui, mar
     if !marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
         return false
     }
-    // Match upstream ConfigScreen.init(): reload config when opening the options screen.
-    st.config = config_load()
-    st.config_dirty = false
-    st.labels = config_labels_load()
-    st.config_screen_open = true
-    st.pending_open_ticks = 0u8
-    st.marrow_pending_active = false
-    st.marrow_pending_wait_frames = 0u32
-    engine_cancel_gesture(mut st.engine)
+    activate_config_screen(mut st)
+    true
+}
+
+priv fn try_open_config_screen_over_menu(mut st: LiveState, in_world: bool) -> bool needs { marrow.Ui, marrow.Save, marrow.Assets } {
+    let flags: u32 = if in_world {
+        marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+    } else {
+        marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG
+    }
+    if !marrow.Ui.open_local_screen_ex(CONFIG_SCREEN_ID, flags) {
+        if !marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+            return false
+        }
+    }
+    activate_config_screen(mut st)
     true
 }
 
@@ -545,6 +564,44 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Assets } {
     sl[0u64].config_dirty = false
     sl[0u64].labels = config_labels_load()
     debug_log(sl[0u64].config, "Reloaded configuration.")
+}
+
+/// Handles `HOOK_SCREEN_LIFECYCLE`: opens the options screen on `SCREEN_EVENT_OPEN_CONFIG`
+/// (for Mod Menu and `Ui.open_mod_config("mousetweaks")`) and saves/clears state on `SCREEN_EVENT_CLOSE`.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Assets } {
+    let .Some(ev) = marrow.Ui.screen_event() else {
+        return
+    }
+    if ev.kind == marrow.SCREEN_EVENT_OPEN_CONFIG {
+        let target: str = marrow.Core.command_text()
+        let self_hash: u64 = std.hash.xxh64(MOD_ID, 0u64)
+        let is_self: bool = (target.is_empty() && ev.target_mod_hash == 0u64)
+            || target == MOD_ID
+            || ev.target_mod_hash == self_hash
+        if !is_self {
+            return
+        }
+        let .Some(lease) = claim_live_state() else {
+            return
+        }
+        defer marrow.state_release<std.Box<LiveState>>(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        let in_world: bool = (ev.flags & marrow.SCREEN_EV_IN_WORLD) != 0u32
+        let _: bool = try_open_config_screen_over_menu(mut sl[0u64], in_world)
+        return
+    }
+    if ev.kind == marrow.SCREEN_EVENT_CLOSE {
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+            return
+        }
+        defer marrow.state_release<std.Box<LiveState>>(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        if sl[0u64].config_screen_open
+            && (!marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32())
+        {
+            close_config_screen_and_save(mut sl[0u64], false)
+        }
+    }
 }
 
 /// Handles the client-side `/mousetweaks` command (`config`, `reload`, `reset`, `status`, `help`).

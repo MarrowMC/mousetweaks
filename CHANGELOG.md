@@ -2,6 +2,23 @@
 
 All notable changes to this unofficial Marrow port of Mouse Tweaks are recorded here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- **Mod Menu Integration**: Open the Mouse Tweaks options screen straight from Mod Menu's Configure button on both the Title Screen and the Pause Menu, and return cleanly to Mod Menu when you click Done or press Escape. ([#2](https://github.com/MarrowMC/mousetweaks/pull/2))
+- **Mod Catalog Metadata and Icon**: Mouse Tweaks now displays a clean-room 64x64 pixel-art icon, description, author and contributor credits, and project links in Mod Menu. ([#2](https://github.com/MarrowMC/mousetweaks/pull/2))
+- **Command Tab-Completion**: Added declarative client command registration for `/mousetweaks` and its `config`, `options`, `reload`, `reset`, `status`, and `help` subcommands. ([#2](https://github.com/MarrowMC/mousetweaks/pull/2))
+
+### Config & UI
+
+#### Improvements
+
+- Added `on_screen_lifecycle` (`.ScreenLifecycle`) handling `SCREEN_EVENT_OPEN_CONFIG` via `Ui.open_local_screen_ex` with `SCREEN_FLAG_ALLOW_OVER_MENU` and `SCREEN_FLAG_MENU_BG` (plus `SCREEN_FLAG_PAUSE` when in a world), and `SCREEN_EVENT_CLOSE` cleanup. ([#2](https://github.com/MarrowMC/mousetweaks/pull/2))
+- Added `MCAT` manifest metadata (`has_config_screen: true`, `description`, `icon`, `repo`, `homepage`, `issues`, `authors`, `contributors`, `links`, `namespaces`), a clean-room 64x64 `assets/mousetweaks/icon.png`, and bumped `sdk` to `^0.3.8`. ([#2](https://github.com/MarrowMC/mousetweaks/pull/2))
+- Declared the client-side `mousetweaks` command tree in `marrow.blood` (`commands:`) for `config`, `options`, `reload`, `reset`, `status`, and `help`. ([#2](https://github.com/MarrowMC/mousetweaks/pull/2))
+
+**Full Changelog**: https://github.com/MarrowMC/mousetweaks/compare/v0.0.1...v0.0.2
 ## 2026-12-25 v0.0.1
 
 ### Highlights
