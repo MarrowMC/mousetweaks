@@ -37,7 +37,7 @@ This is an **unofficial Marrow port** targeting standalone vanilla Minecraft
 | ID | Feature | Upstream source | Port implementation & verification | Status |
 |---|---|---|---|---|
 | GUI-01 | `ConfigScreen` ("Mouse Tweaks Options", 8 cycle/toggle buttons + `Done`, reload on open, save on edit/close/`Escape`, 2-line hover tooltips, HUD exclusion rect, no overlay leak) | `ConfigScreen.java` | `config_screen.blood`, `lib.blood` (`kit_vanilla`, `Ui.open_local_screen`); live E2E `01_config_screen` (109/109) & `02_config_screen_ultrawide` (44/44) | `done` |
-| GUI-02 | Config screen entry point | `ModMenuApiImpl.java`, `ClientHelper.java`, `MouseTweaksForge.java` | Exposed via `/mousetweaks` (`HOOK_CLIENT_COMMAND`); optional Mods-menu `OPEN_CONFIG` hook (`GAP-7b`, non-blocking) can be wired in `v0.0.2` once Marrow adds it | `done` |
+| GUI-02 | Config screen entry point | `ModMenuApiImpl.java`, `ClientHelper.java`, `MouseTweaksForge.java` | Wired via `has_config_screen: true` + `on_screen_lifecycle` (`SCREEN_EVENT_OPEN_CONFIG`, `SCREEN_FLAG_ALLOW_OVER_MENU`) for Mod Menu on Title Screen and Pause Menu, plus `/mousetweaks` (`commands:` + `HOOK_CLIENT_COMMAND`) | `done` |
 | GUI-03 | Pure gesture state machine (`TweakEngine`, zero-alloc, step-driven) | `Main.java`, `MouseButton.java` | `engine.blood`, `engine_tests.blood` (`@budget(max_heap_allocs: 0)`) | `done` |
 | GUI-04 | `RMBTweak`: multi-pass RMB drag placing 1 item per pass (including 2nd/3rd pass on revisited slots), leaving single RMB click to vanilla, cancelling vanilla RMB quick-craft + `skipNextRelease` on first slot exit, `max_stack` and `mayPlace` checks, `count == 1` guard, `BundleItem` RMB drag | `Main.java`, `GuiContainerHandler.disableRMBDraggingFunctionality` | `engine.blood` + `lib.blood` (`MenuWrite.menu_cancel_quick_craft`); verified live in chest (`[3,3,2,2]`), crafting table, player inventory, creative hotbar, and `03_container_tweaks` (81/81) | `done` |
 | GUI-05 | `LMBTweakWithItem`: LMB drag started with empty cursor merges matching stacks (respecting `eq_id` components and `max_stack` + slot cap); single click on crafting output; Shift+LMB quick-moves matching stacks; preserves vanilla LMB even-split drag when started with non-empty cursor | `Main.java` (`onMouseClicked`, `onMouseDrag`) | `engine.blood` + `lib.blood`; verified live with plain, named, enchanted, dirt, and overflow stacks, vanilla `8/8/8` split, and Shift+LMB sweep | `done` |
@@ -100,9 +100,7 @@ slots with `SLOT_FLAG_PLAYER_INV` (auto-set by `kit_vanilla.mc_player_inventory_
 | SEC-05 | Live MC `26.4.1` container drag/scroll conservation E2E (chest, double chest, crafting table, furnace, player inventory, creative inventory, named/enchanted items, bundles, `Escape` mid-drag, live config toggles, save/quit/reload) at `1280x720` (`guiScale: 2`) and `3440x1440` (`guiScale: 3`) | 12/12 `720p` suites + `1440p` suite + `03_container_tweaks.json` (81/81, `relaunch=true`), `0` traps, `0` strict-log hits, clean exit `0` | `done` |
 | SEC-06 | Live multi-mod `MarrowScreen` interop E2E | Co-loaded with `farmersdelight` (`oak_cabinet` 63-slot `MarrowScreen`, `Shift+LMB` sweep moved 8 apples + 6 bread, `0` traps, exit `0`) + `screen_mouse_tests.blood` | `done` |
 
-## Deferred Non-Blocking Follow-Ups (`v0.0.2`)
+## Deferred Non-Blocking Follow-Ups
 
-- **Mods-menu config hook (`GAP-7b`):** Wire into Marrow's standard Mods-menu
-  config-screen entrypoint once added; `/mousetweaks` opens `ConfigScreen` today.
-- **External `.bcfg` disk reload (`GAP-7b`):** Re-read externally edited
+- **External `.bcfg` disk reload:** Re-read externally edited
   `config/mousetweaks.bcfg` once `marrow.Save` exposes a disk-reload call.

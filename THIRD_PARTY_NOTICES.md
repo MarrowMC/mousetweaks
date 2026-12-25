@@ -40,7 +40,8 @@ A full recursive scan of the pinned upstream tree found:
   Visual inspection showed it is a cropped screenshot of a vanilla Minecraft
   inventory slot, cobblestone block, and pointer cursor. This repository does
   not bundle Mojang-derived GUI or block art; all UI is drawn with Marrow's
-  native `kit_vanilla` 9-slice bevels.
+  native `kit_vanilla` 9-slice bevels, and `assets/mousetweaks/icon.png` is
+  original clean-room 64x64 pixel art authored under `BSD-3-Clause`.
 - `gradle/wrapper/gradle-wrapper.jar`, `gradlew`, `gradlew.bat`, and all
   loader-specific build/integration files (`fabric/`, `neoforge/`, `forge/`,
   `fabric-compat-test/`, `mousetweaks.mixins.json`): **excluded** (Marrow is
