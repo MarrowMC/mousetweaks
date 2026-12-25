@@ -518,6 +518,13 @@ pub fn engine_cancel_gesture(mut eng: TweakEngine) {
     eng.pending_steps = 0u32
 }
 
+/// Clears only an active multi-step pending operation without disturbing held drag flags.
+@budget(max_heap_allocs: 0)
+pub fn engine_clear_pending(mut eng: TweakEngine) {
+    eng.pending = .Idle
+    eng.pending_steps = 0u32
+}
+
 /// Returns `true` when `eng` has a pending continuation step.
 @budget(max_heap_allocs: 0)
 pub fn engine_has_pending(eng: TweakEngine) -> bool {
@@ -867,7 +874,9 @@ pub fn engine_on_mouse_clicked(
         .Right => {
             if !stack_snapshot_is_empty(carried) && cfg.rmb_tweak {
                 eng.can_do_rmb_drag = true
-                eng.rmb_tweak_left_original_slot = false
+                // On MarrowScreen, Ui.slot_ex emits PickupHalf immediately on RMB press,
+                // so the starting slot is already clicked before dragging out of it.
+                eng.rmb_tweak_left_original_slot = screen.is_marrow_screen
             } else {
                 eng.can_do_rmb_drag = false
                 eng.rmb_tweak_left_original_slot = false
