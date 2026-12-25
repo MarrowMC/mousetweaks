@@ -1,0 +1,433 @@
+namespace mousetweaks
+
+// `marrow.SimHost` integration tests for live `on_screen_mouse` wiring against
+// Pillar A (`Ui.menu_screen_info`, `Ui.menu_slot_meta`, `Input.screen_mouse_event`,
+// `MenuWrite.menu_cancel_quick_craft`, `MenuWrite.menu_request_continue`, and
+// `MarrowScreen` virtual menu frame-stepped continuation).
+
+priv fn smt_stack(item_bits: u64, count: i64) -> marrow.StackHandle {
+    if item_bits == 0u64 || count <= 0i64 {
+        marrow.stack_handle_empty()
+    } else {
+        marrow.StackHandle { key: resource.key_from_bits(item_bits), amount: count, aux_val: 0u64 }
+    }
+}
+
+priv fn smt_meta(
+    idx: u16,
+    y: i16,
+    player_inv: bool,
+    eq_id: u64,
+    may_place_carried: bool,
+    may_place_hovered: bool,
+    extra_flags: u32,
+) -> marrow.MenuSlotMeta {
+    let f: u32 = marrow.MENU_SLOT_FLAG_ACTIVE | marrow.MENU_SLOT_FLAG_MAY_PICKUP | extra_flags
+    if player_inv { f = f | marrow.MENU_SLOT_FLAG_PLAYER_INV }
+    if may_place_carried { f = f | marrow.MENU_SLOT_FLAG_MAY_PLACE_CARRIED }
+    if may_place_hovered { f = f | marrow.MENU_SLOT_FLAG_MAY_PLACE_HOVERED }
+    marrow.MenuSlotMeta {
+        x: (8u16 + idx * 18u16).to_i16()
+        y
+        w: 16u16
+        h: 16u16
+        section: if player_inv { marrow.MENU_SLOT_SECTION_INVENTORY } else { marrow.MENU_SLOT_SECTION_CONTAINER }
+        pad: 0u8
+        container_slot: idx
+        flags: f
+        max_stack: 64u16
+        max_stack_carried: if may_place_carried { 64u16 } else { 0u16 }
+        max_stack_hovered: if may_place_hovered { 64u16 } else { 0u16 }
+        stack_max_stack: if eq_id != 0u64 { 64u16 } else { 0u16 }
+        eq_id
+    }
+}
+
+priv fn smt_info(
+    gen: u64,
+    cid: i32,
+    hovered: i32,
+    flags: u32,
+    carried_eq: u64,
+    carried_max: u32,
+) -> marrow.MenuScreenInfo {
+    marrow.MenuScreenInfo {
+        screen_gen: gen
+        container_id: cid
+        left_pos: 100i32
+        top_pos: 50i32
+        image_width: 176i32
+        image_height: 166i32
+        hovered_slot: hovered
+        focused_slot: -1i32
+        flags
+        carried_eq_id: carried_eq
+        carried_max_stack: carried_max
+        carried_flags: 0u32
+        hovered_meta_id: 0u32
+        focused_meta_id: 0u32
+    }
+}
+
+priv fn smt_ev(kind: u8, button: i32, mods: u8, flags: u8, dy: f64) -> marrow.ScreenMouseEvent {
+    marrow.ScreenMouseEvent {
+        kind, mods, flags, button,
+        x: 110.0f64, y: 60.0f64, dx: 0.0f64, dy,
+    }
+}
+
+priv fn smt_take_actions(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (Vec<marrow.SimMenuAction>, bool) {
+    std.sync.Shared.with_mutex<marrow.SimState, (Vec<marrow.SimMenuAction>, bool)>(
+        s,
+        |mut st: marrow.SimState| -> (Vec<marrow.SimMenuAction>, bool) {
+            let out: Vec<marrow.SimMenuAction> = Vec.with_capacity<marrow.SimMenuAction>(st.menu_actions.len())
+            let i: u64 = 0u64
+            while i < st.menu_actions.len() {
+                out.push(st.menu_actions[i])
+                i += 1u64
+            }
+            st.menu_actions.clear()
+            let cont: bool = st.menu_continue_requested
+            st.menu_continue_requested = false
+            (move out, cont)
+        },
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smt_zero_alloc_convert(si: marrow.MenuScreenInfo, sh: marrow.StackHandle, meta: marrow.MenuSlotMeta) -> (ScreenMeta, SlotSnapshot) {
+    (screen_meta_from_sdk(si), slot_snapshot_from_sdk(0i32, sh, meta))
+}
+
+test "sdk_snapshot_converters_zero_alloc_and_flags" {
+    let si: marrow.MenuScreenInfo = smt_info(
+        9u64, 0i32, 3i32,
+        marrow.MENU_SCREEN_FLAG_CREATIVE | marrow.MENU_SCREEN_FLAG_HOVER_DESTROY_ITEM | marrow.MENU_SCREEN_FLAG_DISABLE_WHEEL,
+        77u64, 1u32,
+    )
+    let sh: marrow.StackHandle = smt_stack(0xABCDu64, 1i64)
+    let meta: marrow.MenuSlotMeta = smt_meta(
+        0u16, 18i16, false, 77u64, true, false,
+        marrow.MENU_SLOT_FLAG_IS_BUNDLE | marrow.MENU_SLOT_FLAG_RESULT,
+    )
+    let (sm, ss): (ScreenMeta, SlotSnapshot) = smt_zero_alloc_convert(si, sh, meta)
+    assert sm.open && sm.screen_gen == 9u64 && sm.is_creative && sm.disable_wheel_tweak
+    assert sm.hovered_slot == NO_SLOT
+    assert ss.stack.item_hash == 0xABCDu64 && ss.stack.eq_id == 77u64 && ss.stack.is_bundle
+    assert slot_is_crafting_output(ss) && slot_is_ignored(sm, ss)
+}
+
+test "simhost_on_screen_mouse_rmb_drag_and_config_reload_on_reopen" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    let no_data: [i32; 0] = []
+    let slots: [marrow.StackHandle; 4] = [
+        marrow.stack_handle_empty(),
+        marrow.stack_handle_empty(),
+        marrow.stack_handle_empty(),
+        marrow.stack_handle_empty(),
+    ]
+    let metas: [marrow.MenuSlotMeta; 4] = [
+        smt_meta(0u16, 18i16, false, 0u64, true, false, 0u32),
+        smt_meta(1u16, 18i16, false, 0u64, true, false, 0u32),
+        smt_meta(2u16, 84i16, true, 0u64, true, false, 0u32),
+        smt_meta(3u16, 84i16, true, 0u64, true, false, 0u32),
+    ]
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // No event -> safe no-op.
+        marrow.sim_set_screen_mouse_event(s, .None)
+        on_screen_mouse()
+
+        // Open menu gen=1, cid=0, carrying 10 stone (eq_id=101).
+        marrow.sim_set_menu(s, 0u64, 0i32, 1i32, 2u32, slots, smt_stack(1u64, 10i64), no_data)
+        marrow.sim_set_menu_screen_meta(s, smt_info(1u64, 0i32, 0i32, 0u32, 101u64, 64u32), metas)
+
+        // PRESS_PRE RMB on slot 0: arms drag, does NOT cancel or emit clicks.
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_PRESS_PRE, 1i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        assert !marrow.sim_event_cancelled(s)
+        let (a0, c0) = smt_take_actions(s)
+        assert a0.len() == 0u64 && !c0
+
+        // DRAG_PRE RMB to slot 1: emits CANCEL_QUICK_CRAFT(btn=1, skip=true) THEN RMB(0) THEN RMB(1).
+        marrow.sim_set_menu_screen_meta(s, smt_info(1u64, 0i32, 1i32, marrow.MENU_SCREEN_FLAG_QUICK_CRAFTING | marrow.MENU_SCREEN_FLAG_QUICK_CRAFT_RMB, 101u64, 64u32), metas)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_DRAG_PRE, 1i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        let (a1, c1) = smt_take_actions(s)
+        assert !c1 && a1.len() == 3u64
+        assert a1[0u64].op == marrow.SIM_MENU_ACT_CANCEL_QUICK_CRAFT
+        assert a1[0u64].button == 1i32 && a1[0u64].use_max_items
+        assert a1[1u64].op == marrow.SIM_MENU_ACT_CLICK && a1[1u64].slot == 0i32 && a1[1u64].button == 1i32 && a1[1u64].kind == marrow.MENU_CLICK_PICKUP
+        assert a1[2u64].op == marrow.SIM_MENU_ACT_CLICK && a1[2u64].slot == 1i32 && a1[2u64].button == 1i32 && a1[2u64].kind == marrow.MENU_CLICK_PICKUP
+
+        // DRAG_PRE RMB back to slot 0: places 2nd item, no duplicate CANCEL_QUICK_CRAFT.
+        marrow.sim_set_menu_screen_meta(s, smt_info(1u64, 0i32, 0i32, 0u32, 101u64, 64u32), metas)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_DRAG_PRE, 1i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        let (a2, _) = smt_take_actions(s)
+        assert a2.len() == 1u64 && a2[0u64].op == marrow.SIM_MENU_ACT_CLICK && a2[0u64].slot == 0i32
+
+        // RELEASE_PRE RMB clears drag.
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_RELEASE_PRE, 1i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+
+        // Disable RMBTweak in Save and reopen same container_id=0 with new screen_gen=2 -> reloaded before PRESS_PRE!
+        marrow.Save.cfg_set(CFG_RMB_TWEAK, "0")
+        marrow.sim_set_menu_screen_meta(s, smt_info(2u64, 0i32, 0i32, 0u32, 101u64, 64u32), metas)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_PRESS_PRE, 1i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        marrow.sim_set_menu_screen_meta(s, smt_info(2u64, 0i32, 1i32, 0u32, 101u64, 64u32), metas)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_DRAG_PRE, 1i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        let (a3, _) = smt_take_actions(s)
+        assert a3.len() == 0u64
+
+        on_shutdown()
+    }
+}
+
+test "simhost_on_screen_mouse_lmb_eq_id_and_wheel_continue_loop" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let no_data: [i32; 0] = []
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // LMB with item: slot 0 = stone (eq 10), slot 1 = named stone (eq 20), slot 2 = stone (eq 10).
+        let s0: [marrow.StackHandle; 4] = [
+            smt_stack(1u64, 5i64),
+            smt_stack(1u64, 5i64),
+            smt_stack(1u64, 7i64),
+            marrow.stack_handle_empty(),
+        ]
+        let m0: [marrow.MenuSlotMeta; 4] = [
+            smt_meta(0u16, 18i16, false, 10u64, false, true, 0u32),
+            smt_meta(1u16, 18i16, false, 20u64, false, true, 0u32),
+            smt_meta(2u16, 84i16, true, 10u64, false, true, 0u32),
+            smt_meta(3u16, 84i16, true, 0u64, false, true, 0u32),
+        ]
+        marrow.sim_set_menu(s, 0u64, 5i32, 1i32, 2u32, s0, marrow.stack_handle_empty(), no_data)
+        marrow.sim_set_menu_screen_meta(s, smt_info(10u64, 5i32, 0i32, 0u32, 0u64, 0u32), m0)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_PRESS_PRE, 0i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+
+        // Simulate vanilla picking up slot 0 (5 stone, eq 10).
+        let s1: [marrow.StackHandle; 4] = [
+            marrow.stack_handle_empty(),
+            smt_stack(1u64, 5i64),
+            smt_stack(1u64, 7i64),
+            marrow.stack_handle_empty(),
+        ]
+        let m1: [marrow.MenuSlotMeta; 4] = [
+            smt_meta(0u16, 18i16, false, 0u64, true, false, 0u32),
+            smt_meta(1u16, 18i16, false, 20u64, true, false, 0u32),
+            smt_meta(2u16, 84i16, true, 10u64, true, false, 0u32),
+            smt_meta(3u16, 84i16, true, 0u64, true, false, 0u32),
+        ]
+        marrow.sim_set_menu(s, 0u64, 5i32, 2i32, 2u32, s1, smt_stack(1u64, 5i64), no_data)
+        // Drag over slot 1 (different eq_id=20) -> skipped!
+        marrow.sim_set_menu_screen_meta(s, smt_info(10u64, 5i32, 1i32, 0u32, 10u64, 64u32), m1)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_DRAG_PRE, 0i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        let (al1, _) = smt_take_actions(s)
+        assert al1.len() == 0u64
+
+        // Drag over slot 2 (matching eq_id=10) -> 2 LMB clicks (merge + pick back up).
+        marrow.sim_set_menu_screen_meta(s, smt_info(10u64, 5i32, 2i32, 0u32, 10u64, 64u32), m1)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_DRAG_PRE, 0i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        let (al2, _) = smt_take_actions(s)
+        assert al2.len() == 2u64 && al2[0u64].slot == 2i32 && al2[1u64].slot == 2i32 && al2[0u64].kind == marrow.MENU_CLICK_PICKUP
+
+        // Shift+LMB drag over slot 2 (from slot 1) -> QUICK_MOVE.
+        marrow.sim_set_menu_screen_meta(s, smt_info(10u64, 5i32, 1i32, 0u32, 10u64, 64u32), m1)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_DRAG_PRE, 0i32, marrow.MOD_SHIFT, 0u8, 0.0f64)))
+        on_screen_mouse()
+        let (al3, _) = smt_take_actions(s)
+        assert al3.len() == 0u64
+        marrow.sim_set_menu_screen_meta(s, smt_info(10u64, 5i32, 2i32, 0u32, 10u64, 64u32), m1)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_DRAG_PRE, 0i32, marrow.MOD_SHIFT, 0u8, 0.0f64)))
+        on_screen_mouse()
+        let (al4, _) = smt_take_actions(s)
+        assert al4.len() == 1u64 && al4[0u64].slot == 2i32 && al4[0u64].kind == marrow.MENU_CLICK_QUICK_MOVE
+
+        // WheelTweak: SCROLL_PRE ignored, consumed SCROLL_POST ignored, unconsumed SCROLL_POST runs continue loop.
+        let sw0: [marrow.StackHandle; 4] = [
+            smt_stack(4u64, 3i64),
+            marrow.stack_handle_empty(),
+            marrow.stack_handle_empty(),
+            marrow.stack_handle_empty(),
+        ]
+        let mw0: [marrow.MenuSlotMeta; 4] = [
+            smt_meta(0u16, 18i16, false, 40u64, false, true, 0u32),
+            smt_meta(1u16, 18i16, false, 0u64, false, true, 0u32),
+            smt_meta(2u16, 84i16, true, 0u64, false, true, 0u32),
+            smt_meta(3u16, 84i16, true, 0u64, false, true, 0u32),
+        ]
+        marrow.sim_set_menu(s, 0u64, 5i32, 3i32, 2u32, sw0, marrow.stack_handle_empty(), no_data)
+        marrow.sim_set_menu_screen_meta(s, smt_info(10u64, 5i32, 0i32, 0u32, 0u64, 0u32), mw0)
+
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_SCROLL_PRE, -1i32, 0u8, 0u8, -1.0f64)))
+        on_screen_mouse()
+        assert !marrow.sim_event_cancelled(s)
+        let (aw_pre, _) = smt_take_actions(s)
+        assert aw_pre.len() == 0u64
+
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_SCROLL_POST, -1i32, 0u8, marrow.SCREEN_MOUSE_FLAG_CONSUMED, -1.0f64)))
+        on_screen_mouse()
+        assert !marrow.sim_event_cancelled(s)
+        let (aw_con, _) = smt_take_actions(s)
+        assert aw_con.len() == 0u64
+
+        // Step 1: SCROLL_POST dy=-1 -> claims event, emits RMB(0) pickup, requests continue.
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_SCROLL_POST, -1i32, 0u8, 0u8, -1.0f64)))
+        on_screen_mouse()
+        assert marrow.sim_event_cancelled(s)
+        let (aw1, cw1) = smt_take_actions(s)
+        assert cw1 && aw1.len() == 1u64 && aw1[0u64].slot == 0i32 && aw1[0u64].button == 1i32
+
+        // Step 2: host picked up 2 of 3; MENU_CONTINUE arrives WITH CONSUMED flag set!
+        let sw1: [marrow.StackHandle; 4] = [
+            smt_stack(4u64, 1i64),
+            marrow.stack_handle_empty(),
+            marrow.stack_handle_empty(),
+            marrow.stack_handle_empty(),
+        ]
+        let mw1: [marrow.MenuSlotMeta; 4] = [
+            smt_meta(0u16, 18i16, false, 40u64, true, true, 0u32),
+            smt_meta(1u16, 18i16, false, 0u64, true, true, 0u32),
+            smt_meta(2u16, 84i16, true, 0u64, true, true, 0u32),
+            smt_meta(3u16, 84i16, true, 0u64, true, true, 0u32),
+        ]
+        marrow.sim_set_menu(s, 0u64, 5i32, 4i32, 2u32, sw1, smt_stack(4u64, 2i64), no_data)
+        marrow.sim_set_menu_screen_meta(s, smt_info(10u64, 5i32, 0i32, 0u32, 40u64, 64u32), mw1)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_MENU_CONTINUE, -1i32, 0u8, marrow.SCREEN_MOUSE_FLAG_CONSUMED, -1.0f64)))
+        on_screen_mouse()
+        let (aw2, cw2) = smt_take_actions(s)
+        assert cw2 && aw2.len() == 1u64 && aw2[0u64].slot == 2i32 && aw2[0u64].button == 1i32
+
+        // Step 3: host deposited 1 into slot 2, 1 leftover on cursor -> LMB(0) put-back, done!
+        let sw2: [marrow.StackHandle; 4] = [
+            smt_stack(4u64, 1i64),
+            marrow.stack_handle_empty(),
+            smt_stack(4u64, 1i64),
+            marrow.stack_handle_empty(),
+        ]
+        marrow.sim_set_menu(s, 0u64, 5i32, 5i32, 2u32, sw2, smt_stack(4u64, 1i64), no_data)
+        marrow.sim_set_menu_screen_meta(s, smt_info(10u64, 5i32, 0i32, 0u32, 40u64, 64u32), mw1)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_MENU_CONTINUE, -1i32, 0u8, marrow.SCREEN_MOUSE_FLAG_CONSUMED, -1.0f64)))
+        on_screen_mouse()
+        let (aw3, cw3) = smt_take_actions(s)
+        assert !cw3 && aw3.len() == 1u64 && aw3[0u64].slot == 0i32 && aw3[0u64].button == 0i32
+
+        on_shutdown()
+    }
+}
+
+test "simhost_marrow_screen_interop_and_frame_stepped_wheel" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let no_data: [i32; 0] = []
+    let vcid: i32 = marrow.marrow_screen_container_id(42u32)
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // RMB drag on MarrowScreen: starting slot 0 already handled by Ui.slot_ex on press,
+        // so dragging to slot 1 emits ONLY RMB(1) (no CANCEL_QUICK_CRAFT, no double-place on 0).
+        let empty4: [marrow.StackHandle; 4] = [marrow.stack_handle_empty(); 4]
+        let metas: [marrow.MenuSlotMeta; 4] = [
+            smt_meta(0u16, 18i16, false, 0u64, true, false, 0u32),
+            smt_meta(1u16, 18i16, false, 0u64, true, false, 0u32),
+            smt_meta(2u16, 84i16, true, 0u64, true, false, marrow.MENU_SLOT_FLAG_IGNORED),
+            smt_meta(3u16, 84i16, true, 0u64, true, false, 0u32),
+        ]
+        marrow.sim_set_menu(s, 0u64, vcid, 0i32, 2u32, empty4, smt_stack(1u64, 10i64), no_data)
+        marrow.sim_set_menu_screen_meta(s, smt_info(100u64, vcid, 0i32, marrow.MENU_SCREEN_FLAG_MARROW_SCREEN, 11u64, 64u32), metas)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_PRESS_PRE, 1i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        marrow.sim_set_menu_screen_meta(s, smt_info(100u64, vcid, 1i32, marrow.MENU_SCREEN_FLAG_MARROW_SCREEN, 11u64, 64u32), metas)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_DRAG_PRE, 1i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        let (ar1, _) = smt_take_actions(s)
+        assert ar1.len() == 1u64 && ar1[0u64].op == marrow.SIM_MENU_ACT_CLICK && ar1[0u64].slot == 1i32 && ar1[0u64].button == 1i32
+
+        // Ghost/ignored slot 2 is skipped; revisiting slot 0 places again.
+        marrow.sim_set_menu_screen_meta(s, smt_info(100u64, vcid, 2i32, marrow.MENU_SCREEN_FLAG_MARROW_SCREEN, 11u64, 64u32), metas)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_DRAG_PRE, 1i32, 0u8, 0u8, 0.0f64)))
+        on_screen_mouse()
+        let (ar2, _) = smt_take_actions(s)
+        assert ar2.len() == 0u64
+
+        // WheelTweak on MarrowScreen steps via on_hud_2d after waiting `sent + 1` frames.
+        let sw0: [marrow.StackHandle; 4] = [
+            smt_stack(4u64, 2i64),
+            marrow.stack_handle_empty(),
+            marrow.stack_handle_empty(),
+            marrow.stack_handle_empty(),
+        ]
+        let mw0: [marrow.MenuSlotMeta; 4] = [
+            smt_meta(0u16, 18i16, false, 44u64, false, true, 0u32),
+            smt_meta(1u16, 18i16, false, 0u64, false, true, 0u32),
+            smt_meta(2u16, 84i16, true, 0u64, false, true, marrow.MENU_SLOT_FLAG_IGNORED),
+            smt_meta(3u16, 84i16, true, 0u64, false, true, 0u32),
+        ]
+        // DISABLE_WHEEL opt-out blocks wheel tweak.
+        marrow.sim_set_menu(s, 0u64, vcid, 0i32, 2u32, sw0, marrow.stack_handle_empty(), no_data)
+        marrow.sim_set_menu_screen_meta(s, smt_info(100u64, vcid, 0i32, marrow.MENU_SCREEN_FLAG_MARROW_SCREEN | marrow.MENU_SCREEN_FLAG_DISABLE_WHEEL, 0u64, 0u32), mw0)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_SCROLL_POST, -1i32, 0u8, 0u8, -1.0f64)))
+        on_screen_mouse()
+        let (ad, _) = smt_take_actions(s)
+        assert ad.len() == 0u64
+
+        // Enabled wheel tweak: queues RMB(0), waits 2 Hud2d frames, then queues RMB(3) (skipping ignored slot 2!).
+        marrow.sim_set_menu_screen_meta(s, smt_info(100u64, vcid, 0i32, marrow.MENU_SCREEN_FLAG_MARROW_SCREEN, 0u64, 0u32), mw0)
+        marrow.sim_set_screen_mouse_event(s, .Some(smt_ev(marrow.SCREEN_MOUSE_SCROLL_POST, -1i32, 0u8, 0u8, -1.0f64)))
+        on_screen_mouse()
+        let (am1, cm1) = smt_take_actions(s)
+        assert !cm1 && am1.len() == 1u64 && am1[0u64].slot == 0i32 && am1[0u64].button == 1i32
+
+        // Wait frames (sent=1 -> wait_frames=2).
+        on_hud_2d()
+        on_hud_2d()
+        let (am_wait, _) = smt_take_actions(s)
+        assert am_wait.len() == 0u64
+
+        // Owning mod applied RMB(0): slot 0 has 1, carried has 1.
+        let sw1: [marrow.StackHandle; 4] = [
+            smt_stack(4u64, 1i64),
+            marrow.stack_handle_empty(),
+            marrow.stack_handle_empty(),
+            marrow.stack_handle_empty(),
+        ]
+        let mw1: [marrow.MenuSlotMeta; 4] = [
+            smt_meta(0u16, 18i16, false, 44u64, true, true, 0u32),
+            smt_meta(1u16, 18i16, false, 0u64, true, true, 0u32),
+            smt_meta(2u16, 84i16, true, 0u64, true, true, marrow.MENU_SLOT_FLAG_IGNORED),
+            smt_meta(3u16, 84i16, true, 0u64, true, true, 0u32),
+        ]
+        marrow.sim_set_menu(s, 0u64, vcid, 0i32, 2u32, sw1, smt_stack(4u64, 1i64), no_data)
+        marrow.sim_set_menu_screen_meta(s, smt_info(100u64, vcid, 0i32, marrow.MENU_SCREEN_FLAG_MARROW_SCREEN, 44u64, 64u32), mw1)
+        on_hud_2d()
+        let (am2, _) = smt_take_actions(s)
+        assert am2.len() == 1u64 && am2[0u64].slot == 3i32 && am2[0u64].button == 1i32
+
+        // Escape cancels remaining pending step cleanly.
+        marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+        on_input()
+        on_hud_2d()
+        on_hud_2d()
+        on_hud_2d()
+        let (am3, _) = smt_take_actions(s)
+        assert am3.len() == 0u64
+
+        on_shutdown()
+    }
+}

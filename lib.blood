@@ -3,22 +3,19 @@ namespace mousetweaks
 // Unofficial Marrow port of YaLTeR/MouseTweaks (BSD-3-Clause) for Minecraft 26.4.1.
 //
 // Client-only mod entrypoint. Live state is boxed behind `std.Box<LiveState>`
-// inside `marrow.StateLease` so hook stack frames stay tiny on the 1 MiB
-// Windows JVM render thread.
-//
-// Note on live container-screen hook wiring (SDK 0.3.6):
-// The full Mouse Tweaks state machine (`engine.blood`), config persistence
-// (`config.blood`), `/mousetweaks` client command, and native `ConfigScreen`
-// (`config_screen.blood`) are complete. Live vanilla `AbstractContainerScreen`
-// and `MarrowScreen` gesture dispatch intentionally stays inactive until Marrow
-// core exposes hovered-slot/slot-rect/slot-flag metadata, exact component
-// equality for menu and carried stacks, typed screen mouse drag/post-scroll
-// events, quick-craft cancellation, and synchronous `slotClicked` routing
-// (see `PARITY.md`, GAP-1..GAP-6). No hardcoded pixel tables or uncancelled
-// drag workarounds are used.
+// inside `marrow.StateLease`, and the 512-slot menu mirror buffers are
+// pre-allocated once on the heap so hook stack frames stay tiny on the 1 MiB
+// Windows JVM render thread and steady-state `on_screen_mouse` runs with zero
+// heap allocations for every vanilla container (`<= 96` slots).
 
 /// Maximum client ticks to wait for `ChatScreen` to close after `/mousetweaks` before dropping the open request.
 pub const PENDING_OPEN_TIMEOUT_TICKS: u8 = 20u8
+
+/// Maximum `MenuWrite` actions submitted per single `HOOK_SCREEN_MOUSE` event (matches host cap `256`).
+pub const MAX_EVENT_MENU_ACTIONS: u32 = 256u32
+
+/// Action-budget reserve kept free for put-back clicks before starting another wheel pass.
+priv const EVENT_ACTION_RESERVE: u32 = 4u32
 
 /// Parsed `/mousetweaks` client subcommand.
 @derive(Copy, Eq)
@@ -49,18 +46,42 @@ pub struct LiveState {
     pub config_screen_open: bool
     /// Countdown ticks to open `CONFIG_SCREEN_ID` once `ChatScreen` finishes closing (never persisted).
     pub pending_open_ticks: u8
-    /// Last observed open vanilla menu `container_id` (for reset tracking).
+    /// `true` when a container menu was open on the last tick or screen-mouse event.
     pub last_menu_open: bool
     /// Last observed `container_id` when `last_menu_open` is `true`.
     pub last_container_id: i32
+    /// Last observed `screen_gen` when `last_menu_open` is `true`.
+    pub last_screen_gen: u64
+    /// `MenuWrite` actions submitted during the current `HOOK_SCREEN_MOUSE` event and its continuations.
+    pub event_actions_sent: u32
+    /// `true` while stepping a multi-step `TweakEngine` operation across `Hud2d` frames on a `MarrowScreen`.
+    pub marrow_pending_active: bool
+    /// Remaining `Hud2d` frames to wait for queued `MarrowScreen` synthetic `SlotAction`s to drain.
+    pub marrow_pending_wait_frames: u32
     /// Pure Mouse Tweaks gesture state machine.
     pub engine: TweakEngine
     /// Pre-allocated scratch buffers reused across all gesture steps.
     pub scratch: EngineScratch
+    /// Pre-allocated 512-entry `Ui.menu_slots` read buffer (heap-owned, reused in place).
+    pub raw_slots: Vec<marrow.StackHandle>
+    /// Pre-allocated 512-entry `Ui.menu_slot_meta` read buffer (heap-owned, reused in place).
+    pub raw_meta: Vec<marrow.MenuSlotMeta>
+    /// Pre-allocated 512-entry converted `SlotSnapshot` buffer (heap-owned, reused in place).
+    pub snaps: Vec<SlotSnapshot>
 }
 
-/// Constructs a fresh `LiveState` with default config, default labels, and idle engine.
+/// Constructs a fresh `LiveState` with default config, default labels, idle engine, and pre-sized buffers.
 pub fn live_state_new() -> LiveState {
+    let raw_slots: Vec<marrow.StackHandle> = Vec.with_capacity<marrow.StackHandle>(MAX_ENGINE_SLOTS)
+    let raw_meta: Vec<marrow.MenuSlotMeta> = Vec.with_capacity<marrow.MenuSlotMeta>(MAX_ENGINE_SLOTS)
+    let snaps: Vec<SlotSnapshot> = Vec.with_capacity<SlotSnapshot>(MAX_ENGINE_SLOTS)
+    let i: u64 = 0u64
+    while i < MAX_ENGINE_SLOTS {
+        raw_slots.push(marrow.stack_handle_empty())
+        raw_meta.push(marrow.menu_slot_meta_empty())
+        snaps.push(slot_snapshot_empty(i.to_i32()))
+        i += 1u64
+    }
     LiveState {
         config: config_default()
         config_dirty: false
@@ -69,13 +90,104 @@ pub fn live_state_new() -> LiveState {
         pending_open_ticks: 0u8
         last_menu_open: false
         last_container_id: 0i32
+        last_screen_gen: 0u64
+        event_actions_sent: 0u32
+        marrow_pending_active: false
+        marrow_pending_wait_frames: 0u32
         engine: engine_new()
         scratch: engine_scratch_new()
+        raw_slots: move raw_slots
+        raw_meta: move raw_meta
+        snaps: move snaps
     }
 }
 
 priv fn claim_live_state() -> Option<marrow.StateLease<std.Box<LiveState>>> needs { marrow.Core } {
     marrow.state_claim<std.Box<LiveState>>(|| std.Box.new<LiveState>(live_state_new()))
+}
+
+/// Converts a `marrow.MenuScreenInfo` into the engine's `ScreenMeta` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn screen_meta_from_sdk(si: marrow.MenuScreenInfo) -> ScreenMeta {
+    let hover_destroy: bool = (si.flags & marrow.MENU_SCREEN_FLAG_HOVER_DESTROY_ITEM) != 0u32
+    ScreenMeta {
+        open: si.screen_gen != 0u64
+        screen_gen: si.screen_gen
+        container_id: si.container_id
+        hovered_slot: if hover_destroy { NO_SLOT } else { si.hovered_slot }
+        is_creative: (si.flags & marrow.MENU_SCREEN_FLAG_CREATIVE) != 0u32
+        is_marrow_screen: (si.flags & marrow.MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32
+        disable_mouse_tweaks: (si.flags & marrow.MENU_SCREEN_FLAG_DISABLE_TWEAKS) != 0u32
+        disable_wheel_tweak: (si.flags & marrow.MENU_SCREEN_FLAG_DISABLE_WHEEL) != 0u32
+    }
+}
+
+/// Converts a `marrow.StackHandle` and its component identity metadata into a `StackSnapshot`.
+@budget(max_heap_allocs: 0)
+pub fn stack_snapshot_from_sdk(
+    sh: marrow.StackHandle,
+    eq_id: u64,
+    max_stack: u32,
+    is_bundle: bool,
+) -> StackSnapshot {
+    if marrow.stack_handle_is_empty(sh) || sh.amount <= 0i64 {
+        return stack_snapshot_empty()
+    }
+    let count: u32 = if sh.amount > 0xFFFF_FFFFi64 {
+        0xFFFF_FFFFu32
+    } else {
+        sh.amount.to_u32()
+    }
+    let eff_max: u32 = if max_stack > 0u32 { max_stack } else { 64u32 }
+    StackSnapshot {
+        item_hash: sh.key.bits
+        eq_id
+        count
+        max_stack: eff_max
+        is_bundle
+    }
+}
+
+/// Maps `marrow.MENU_SLOT_FLAG_*` bits to the engine's `SLOT_META_*` bitmask.
+@budget(max_heap_allocs: 0)
+pub fn slot_flags_from_sdk(sdk_flags: u32) -> u32 {
+    let f: u32 = 0u32
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_PLAYER_INV) != 0u32 { f = f | SLOT_META_PLAYER_INV }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_ACTIVE) != 0u32 { f = f | SLOT_META_ACTIVE }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_FAKE) != 0u32 { f = f | SLOT_META_FAKE }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_RESULT) != 0u32 { f = f | SLOT_META_RESULT }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_NON_INTERACTIVE) != 0u32 { f = f | SLOT_META_NON_INTERACTIVE }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_MAY_PICKUP) != 0u32 { f = f | SLOT_META_MAY_PICKUP }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_MAY_PLACE_CARRIED) != 0u32 { f = f | SLOT_META_MAY_PLACE_CARRIED }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_MAY_PLACE_HOVERED) != 0u32 { f = f | SLOT_META_MAY_PLACE_HOVERED }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_IGNORED) != 0u32 { f = f | SLOT_META_IGNORED }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_DESTROY_ITEM) != 0u32 { f = f | SLOT_META_DESTROY_ITEM }
+    if (sdk_flags & marrow.MENU_SLOT_FLAG_CREATIVE_PICKER) != 0u32 { f = f | SLOT_META_CREATIVE_PICKER }
+    f
+}
+
+/// Converts one `marrow.StackHandle` and `marrow.MenuSlotMeta` pair into a `SlotSnapshot`.
+@budget(max_heap_allocs: 0)
+pub fn slot_snapshot_from_sdk(index: i32, sh: marrow.StackHandle, meta: marrow.MenuSlotMeta) -> SlotSnapshot {
+    let is_bundle: bool = (meta.flags & marrow.MENU_SLOT_FLAG_IS_BUNDLE) != 0u32
+    let item_max: u32 = if meta.stack_max_stack > 0u16 {
+        meta.stack_max_stack.to_u32()
+    } else {
+        meta.max_stack.to_u32()
+    }
+    SlotSnapshot {
+        index
+        x: meta.x.to_i32()
+        y: meta.y.to_i32()
+        w: meta.w.to_i32()
+        h: meta.h.to_i32()
+        section: slot_section_from_u8(meta.section)
+        flags: slot_flags_from_sdk(meta.flags)
+        max_stack: meta.max_stack.to_u32()
+        max_stack_carried: meta.max_stack_carried.to_u32()
+        max_stack_hovered: meta.max_stack_hovered.to_u32()
+        stack: stack_snapshot_from_sdk(sh, meta.eq_id, item_max, is_bundle)
+    }
 }
 
 /// Parses a client command string (without a leading `/`) into a `ClientCmd`.
@@ -184,6 +296,173 @@ pub fn dispatch_slot_clicks(
     sent
 }
 
+priv fn clear_menu_tracking(mut st: LiveState) {
+    st.last_menu_open = false
+    st.last_container_id = 0i32
+    st.last_screen_gen = 0u64
+    st.event_actions_sent = 0u32
+    st.marrow_pending_active = false
+    st.marrow_pending_wait_frames = 0u32
+    engine_reset(mut st.engine)
+}
+
+/// Reads the live open menu snapshot into `st`'s pre-allocated buffers.
+/// Returns `(screen, carried, slot_count)` or `.None` when no container screen is open or metadata is absent.
+priv fn read_live_menu_snapshot(mut st: LiveState) -> Option<(ScreenMeta, StackSnapshot, u64)> needs { marrow.Ui } {
+    let .Some(info) = marrow.Ui.menu_info() else {
+        return .None
+    }
+    let .Some(si) = marrow.Ui.menu_screen_info() else {
+        return .None
+    }
+    if si.screen_gen == 0u64 || si.container_id != info.container_id {
+        return .None
+    }
+    let want: u64 = if info.slot_count.to_u64() < MAX_ENGINE_SLOTS {
+        info.slot_count.to_u64()
+    } else {
+        MAX_ENGINE_SLOTS
+    }
+    let n: u64 = if want == 0u64 {
+        0u64
+    } else {
+        // Slice strictly to `want` so `bmod_layers` stays on its stack buffer for `<= 96` slots.
+        let rs: [marrow.StackHandle] = st.raw_slots.view_of_mut()
+        let got_slots: u32 = marrow.Ui.menu_slots(mut rs[0u64..want])
+        let rm: [marrow.MenuSlotMeta] = st.raw_meta.view_of_mut()
+        let got_meta: u32 = marrow.Ui.menu_slot_meta(mut rm[0u64..want])
+        let gs: u64 = got_slots.to_u64()
+        let gm: u64 = got_meta.to_u64()
+        if gs < gm { gs } else { gm }
+    }
+    if n < want {
+        // Incomplete/mismatched mirror snapshot; fail closed without guessing slot metadata.
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let sh: marrow.StackHandle = st.raw_slots[i]
+        let meta: marrow.MenuSlotMeta = st.raw_meta[i]
+        st.snaps[i] = slot_snapshot_from_sdk(i.to_i32(), sh, meta)
+        i += 1u64
+    }
+    let carried_sh: marrow.StackHandle = marrow.Ui.menu_carried()
+    let carried_bundle: bool = (si.carried_flags & marrow.MENU_STACK_FLAG_BUNDLE) != 0u32
+    let carried: StackSnapshot = stack_snapshot_from_sdk(
+        carried_sh,
+        si.carried_eq_id,
+        si.carried_max_stack,
+        carried_bundle,
+    )
+    .Some((screen_meta_from_sdk(si), carried, n))
+}
+
+priv fn pending_is_new_pass(op: PendingOp) -> bool {
+    match op {
+        .CraftingPush { .. } => true,
+        .CraftingPullToCursor { .. } => true,
+        .PushStart { .. } => true,
+        .PullLoop { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn apply_tweak_outcome(
+    mut st: LiveState,
+    screen: ScreenMeta,
+    out: TweakOutcome,
+    in_screen_mouse: bool,
+) needs { marrow.Core, marrow.MenuWrite } {
+    if out.handled && in_screen_mouse {
+        marrow.Core.cancel_event()
+    }
+    if !screen.is_marrow_screen && (out.cancel_rmb_quick_craft || out.skip_next_release) {
+        let qc_ok: bool = marrow.MenuWrite.menu_cancel_quick_craft(
+            screen.container_id,
+            1i32,
+            out.skip_next_release,
+        )
+        if qc_ok {
+            st.event_actions_sent += 1u32
+        }
+    }
+    let sent: u32 = 0u32
+    if out.action_count > 0u32 {
+        let rem_budget: u32 = if st.event_actions_sent < MAX_EVENT_MENU_ACTIONS {
+            MAX_EVENT_MENU_ACTIONS - st.event_actions_sent
+        } else {
+            0u32
+        }
+        let to_send: u32 = if out.action_count < rem_budget { out.action_count } else { rem_budget }
+        if to_send > 0u32 {
+            sent = dispatch_slot_clicks(screen.container_id, st.scratch.actions, to_send)
+            st.event_actions_sent += sent
+        }
+        if sent < out.action_count {
+            // Queue/budget filled mid-step; abort follow-up passes cleanly.
+            engine_clear_pending(mut st.engine)
+            st.marrow_pending_active = false
+            st.marrow_pending_wait_frames = 0u32
+            return
+        }
+    }
+    if out.needs_continue {
+        if screen.is_marrow_screen {
+            // Virtual MarrowScreen drains 1 synthetic SlotAction per Hud2d frame;
+            // wait `sent + 1` frames so the owning mod publishes updated slots and carried stack.
+            st.marrow_pending_active = true
+            st.marrow_pending_wait_frames = sent + 1u32
+        } else if in_screen_mouse {
+            if pending_is_new_pass(st.engine.pending)
+                && st.event_actions_sent + EVENT_ACTION_RESERVE >= MAX_EVENT_MENU_ACTIONS
+            {
+                engine_clear_pending(mut st.engine)
+            } else if !marrow.MenuWrite.menu_request_continue() {
+                engine_clear_pending(mut st.engine)
+            }
+        } else {
+            engine_clear_pending(mut st.engine)
+        }
+    } else {
+        st.marrow_pending_active = false
+        st.marrow_pending_wait_frames = 0u32
+    }
+}
+
+priv fn step_marrow_screen_pending(mut st: LiveState) needs { marrow.Core, marrow.Ui, marrow.MenuWrite } {
+    if !st.marrow_pending_active {
+        return
+    }
+    if !engine_has_pending(st.engine) {
+        st.marrow_pending_active = false
+        st.marrow_pending_wait_frames = 0u32
+        return
+    }
+    if st.marrow_pending_wait_frames > 0u32 {
+        st.marrow_pending_wait_frames -= 1u32
+        return
+    }
+    let .Some((screen, carried, n)) = read_live_menu_snapshot(mut st) else {
+        clear_menu_tracking(mut st)
+        return
+    }
+    if !screen.is_marrow_screen {
+        st.marrow_pending_active = false
+        st.marrow_pending_wait_frames = 0u32
+        engine_clear_pending(mut st.engine)
+        return
+    }
+    // Use disjoint local `eng` + `cfg` + `scratch` so Blood's borrow checker sees zero aliasing with `st.snaps`.
+    let eng: TweakEngine = st.engine
+    let cfg: Config = st.config
+    let scratch: EngineScratch = std.mem.replace<EngineScratch>(mut st.scratch, engine_scratch_new())
+    let out: TweakOutcome = engine_step_pending(mut eng, cfg, screen, st.snaps.view_of()[0u64..n], carried, mut scratch)
+    st.scratch = move scratch
+    st.engine = eng
+    st.event_actions_sent = 0u32
+    apply_tweak_outcome(mut st, screen, out, false)
+}
+
 priv fn try_open_config_screen(mut st: LiveState) -> bool needs { marrow.Ui, marrow.Save, marrow.Assets } {
     if st.config_screen_open && marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32() {
         st.pending_open_ticks = 0u8
@@ -201,6 +480,8 @@ priv fn try_open_config_screen(mut st: LiveState) -> bool needs { marrow.Ui, mar
     st.labels = config_labels_load()
     st.config_screen_open = true
     st.pending_open_ticks = 0u8
+    st.marrow_pending_active = false
+    st.marrow_pending_wait_frames = 0u32
     engine_cancel_gesture(mut st.engine)
     true
 }
@@ -228,9 +509,7 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Assets } {
     sl[0u64].labels = config_labels_load()
     sl[0u64].config_screen_open = false
     sl[0u64].pending_open_ticks = 0u8
-    sl[0u64].last_menu_open = false
-    sl[0u64].last_container_id = 0i32
-    engine_reset(mut sl[0u64].engine)
+    clear_menu_tracking(mut sl[0u64])
     marrow.Core.log(.Info, "Initialized.")
 }
 
@@ -246,9 +525,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Save, marrow.Ui } {
                 sl[0u64].config_dirty = false
             }
             sl[0u64].pending_open_ticks = 0u8
-            sl[0u64].last_menu_open = false
-            sl[0u64].last_container_id = 0i32
-            engine_reset(mut sl[0u64].engine)
+            clear_menu_tracking(mut sl[0u64])
             marrow.state_release<std.Box<LiveState>>(move lease)
         },
         .Missing => {},
@@ -289,7 +566,7 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.A
         .Ignore => {},
         .OpenConfig => {
             if !try_open_config_screen(mut sl[0u64]) {
-                // `ChatScreen` is usually still open while `sendCommand` runs; open once it closes.
+                // If `ChatScreen` is still closing while `sendCommand` runs, open on the next free tick.
                 sl[0u64].pending_open_ticks = PENDING_OPEN_TIMEOUT_TICKS
             }
         },
@@ -314,7 +591,7 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.A
     }
 }
 
-/// Processes deferred `/mousetweaks` screen opens, detects external screen closes, and resets engine state on menu close.
+/// Processes deferred `/mousetweaks` screen opens, detects external screen closes, and resets engine state on menu close or change.
 pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Assets } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
         return
@@ -334,18 +611,26 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.Asse
         }
     }
 
-    match marrow.Ui.menu_info() {
+    match marrow.Ui.menu_screen_info() {
         .None => {
-            if sl[0u64].last_menu_open || sl[0u64].engine.has_screen {
-                sl[0u64].last_menu_open = false
-                sl[0u64].last_container_id = 0i32
-                engine_reset(mut sl[0u64].engine)
+            if sl[0u64].last_menu_open || sl[0u64].engine.has_screen || sl[0u64].marrow_pending_active {
+                clear_menu_tracking(mut sl[0u64])
             }
         },
-        .Some(info) => {
-            if !sl[0u64].last_menu_open || sl[0u64].last_container_id != info.container_id {
+        .Some(si) => {
+            if si.screen_gen == 0u64 {
+                if sl[0u64].last_menu_open || sl[0u64].engine.has_screen || sl[0u64].marrow_pending_active {
+                    clear_menu_tracking(mut sl[0u64])
+                }
+            } else if !sl[0u64].last_menu_open
+                || sl[0u64].last_container_id != si.container_id
+                || sl[0u64].last_screen_gen != si.screen_gen
+            {
                 sl[0u64].last_menu_open = true
-                sl[0u64].last_container_id = info.container_id
+                sl[0u64].last_container_id = si.container_id
+                sl[0u64].last_screen_gen = si.screen_gen
+                sl[0u64].marrow_pending_active = false
+                sl[0u64].marrow_pending_wait_frames = 0u32
                 engine_cancel_gesture(mut sl[0u64].engine)
             }
         },
@@ -375,13 +660,123 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Save } {
         return
     }
 
-    if sl[0u64].engine.has_screen {
+    if sl[0u64].engine.has_screen || sl[0u64].marrow_pending_active {
+        sl[0u64].marrow_pending_active = false
+        sl[0u64].marrow_pending_wait_frames = 0u32
         engine_cancel_gesture(mut sl[0u64].engine)
     }
 }
 
-/// Renders the `Mouse Tweaks Options` screen exclusively while `CONFIG_SCREEN_ID` is open and owned by this mod.
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Save } {
+/// Drives live `RMBTweak`, `LMBTweakWithItem`, `LMBTweakWithoutItem`, and `WheelTweak` on
+/// vanilla `AbstractContainerScreen` and `MarrowScreen` menus during `HOOK_SCREEN_MOUSE`.
+pub fn on_screen_mouse() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.MenuWrite, marrow.Save } {
+    let .Some(ev) = marrow.Input.screen_mouse_event() else {
+        return
+    }
+    // Let vanilla and scrollable widgets handle scroll first; we act on SCROLL_POST.
+    if ev.kind == marrow.SCREEN_MOUSE_SCROLL_PRE {
+        return
+    }
+
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+        return
+    }
+    defer marrow.state_release<std.Box<LiveState>>(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    // Never run slot tweaks over our own options screen.
+    if sl[0u64].config_screen_open
+        && marrow.Ui.gui_screen_open()
+        && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+    {
+        return
+    }
+
+    let is_continue: bool = ev.kind == marrow.SCREEN_MOUSE_MENU_CONTINUE
+    if is_continue && !engine_has_pending(sl[0u64].engine) {
+        return
+    }
+
+    let consumed: bool = (ev.flags & marrow.SCREEN_MOUSE_FLAG_CONSUMED) != 0u8
+    if consumed && (ev.kind == marrow.SCREEN_MOUSE_PRESS_PRE || ev.kind == marrow.SCREEN_MOUSE_DRAG_PRE) {
+        return
+    }
+
+    let .Some((screen, carried, n)) = read_live_menu_snapshot(mut sl[0u64]) else {
+        if sl[0u64].last_menu_open || sl[0u64].engine.has_screen || sl[0u64].marrow_pending_active {
+            clear_menu_tracking(mut sl[0u64])
+        }
+        return
+    }
+
+    sl[0u64].last_menu_open = true
+    sl[0u64].last_container_id = screen.container_id
+    sl[0u64].last_screen_gen = screen.screen_gen
+
+    // Match upstream `Main.updateScreen`: reload config on a newly opened screen before inspecting toggles.
+    let eng: TweakEngine = sl[0u64].engine
+    if !is_continue {
+        sl[0u64].event_actions_sent = 0u32
+        let (changed, reload): (bool, bool) = engine_update_screen(mut eng, screen)
+        if changed {
+            sl[0u64].marrow_pending_active = false
+            sl[0u64].marrow_pending_wait_frames = 0u32
+        }
+        if reload {
+            sl[0u64].config = config_load()
+            sl[0u64].config_dirty = false
+            if sl[0u64].config.debug {
+                let kind_lbl: str = if screen.is_marrow_screen {
+                    "MarrowScreen"
+                } else if screen.is_creative {
+                    "CreativeModeInventoryScreen"
+                } else {
+                    "AbstractContainerScreen"
+                }
+                let en_lbl: str = if screen.disable_mouse_tweaks { "disabled" } else { "enabled" }
+                let wh_lbl: str = if screen.disable_wheel_tweak { "disabled" } else { "enabled" }
+                marrow.Core.log(.Info, "Opened $kind_lbl (cid=${screen.container_id}, gen=${screen.screen_gen}); tweaks=$en_lbl, wheel=$wh_lbl.")
+            }
+        }
+    }
+
+    let cfg: Config = sl[0u64].config
+    let scratch: EngineScratch = std.mem.replace<EngineScratch>(mut sl[0u64].scratch, engine_scratch_new())
+    let out: TweakOutcome = if ev.kind == marrow.SCREEN_MOUSE_PRESS_PRE {
+        match mouse_button_from_event(ev.button) {
+            .Some(btn) => engine_on_mouse_clicked(mut eng, cfg, screen, sl[0u64].snaps.view_of()[0u64..n], carried, btn, mut scratch),
+            .None => tweak_outcome_none(),
+        }
+    } else if ev.kind == marrow.SCREEN_MOUSE_RELEASE_PRE {
+        match mouse_button_from_event(ev.button) {
+            .Some(btn) => engine_on_mouse_released(mut eng, screen, btn, mut scratch),
+            .None => tweak_outcome_none(),
+        }
+    } else if ev.kind == marrow.SCREEN_MOUSE_DRAG_PRE {
+        match mouse_button_from_event(ev.button) {
+            .Some(btn) => {
+                let shift_down: bool = (ev.mods & marrow.MOD_SHIFT) != 0u8
+                    || marrow.Input.key_down(marrow.KEY_LEFT_SHIFT)
+                    || marrow.Input.key_down(marrow.KEY_RIGHT_SHIFT)
+                engine_on_mouse_drag(mut eng, cfg, screen, sl[0u64].snaps.view_of()[0u64..n], carried, btn, shift_down, mut scratch)
+            },
+            .None => tweak_outcome_none(),
+        }
+    } else if ev.kind == marrow.SCREEN_MOUSE_SCROLL_POST {
+        engine_on_mouse_scrolled(mut eng, cfg, screen, sl[0u64].snaps.view_of()[0u64..n], carried, ev.dy, consumed, mut scratch)
+    } else if is_continue {
+        engine_step_pending(mut eng, cfg, screen, sl[0u64].snaps.view_of()[0u64..n], carried, mut scratch)
+    } else {
+        tweak_outcome_none()
+    }
+
+    sl[0u64].scratch = move scratch
+    sl[0u64].engine = eng
+    apply_tweak_outcome(mut sl[0u64], screen, out, true)
+}
+
+/// Renders the `Mouse Tweaks Options` screen while open, or advances pending `MarrowScreen` slot-tweak steps.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.MenuWrite } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
         return
     }
@@ -389,6 +784,9 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Save } {
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
 
     if !sl[0u64].config_screen_open {
+        if sl[0u64].marrow_pending_active {
+            step_marrow_screen_pending(mut sl[0u64])
+        }
         return
     }
     if !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32() {

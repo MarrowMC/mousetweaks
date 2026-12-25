@@ -10,6 +10,6 @@ Mod {
     license: "BSD-3-Clause"
     authors: ["MarrowMC (unofficial port; original by Ivan Molodetskikh / YaLTeR)"]
     caps: [.Input, .Hud, .MenuWrite, .Save, .Assets]
-    hooks: [.Init, .Shutdown, .ClientTick, .Hud2d, .Input, .ConfigReload, .ClientCommand]
+    hooks: [.Init, .Shutdown, .ClientTick, .Hud2d, .Input, .ConfigReload, .ClientCommand, .ScreenMouse]
     deps: []
 }

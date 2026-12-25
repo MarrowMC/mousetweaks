@@ -2,16 +2,32 @@
 
 All notable changes to this unofficial Marrow port of Mouse Tweaks are recorded here.
 
-## Unreleased
+## 2026-12-25 v0.0.1
 
 ### Highlights
 
-- Initial clean-room Blood port of Mouse Tweaks `2.32` for standalone Minecraft `26.4.1` (untagged pending Marrow core container-screen SDK primitives `GAP-1..GAP-6` in `PARITY.md`).
+- **Multi-Pass RMB Drag**: Hold right-click and drag across container or crafting slots to place one item per pass, including a second or third item when you drag back over a slot you already visited. Single right-clicks stay handled by vanilla. ([#1](https://github.com/MarrowMC/mousetweaks/pull/1))
+- **LMB Gather and Shift+LMB Sweep**: Pick up a stack and drag with left-click to gather matching items (or hold Shift to move them), while keeping named, enchanted, and other component-distinct stacks separate. Hold Shift and drag with an empty cursor to sweep entire rows into or out of chests, double chests, and `MarrowScreen` mod GUIs. ([#1](https://github.com/MarrowMC/mousetweaks/pull/1))
+- **Scroll-Wheel Push and Pull**: Scroll over any slot to move items between inventories with all four scroll direction modes, `First to Last` / `Last to First` search order, `Proportional` / `Always One` scaling, fractional scroll accumulation, crafting batch output, furnace smelting preservation, and Minecraft `26.4.1` bundle safety. ([#1](https://github.com/MarrowMC/mousetweaks/pull/1))
+- **Native Options Screen and `/mousetweaks` Command**: Run `/mousetweaks` in chat to toggle all eight upstream options live in a pixel-snapped Minecraft-styled options screen, persisted automatically to `config/mousetweaks.bcfg`. ([`1bb0f48`](https://github.com/MarrowMC/mousetweaks/commit/1bb0f4854da709edaca6a3f44bc9887bb214b15d))
 
-### Engine and Configuration
+### Container Gestures & Interop
 
 #### Improvements
 
-- Added the zero-allocation, step-driven `TweakEngine` covering `RMBTweak`, `LMBTweakWithItem`, `LMBTweakWithoutItem`, `WheelTweak`, all 4 scroll directions, both search orders, both scaling modes, fractional scroll accumulation, crafting output batches, bundles, furnace smelting preservation, and special/creative/ignored slots.
-- Added all 8 upstream configuration options persisted to `config/mousetweaks.bcfg`, plus a fail-closed upstream `MouseTweaks.cfg` properties parser and formatter.
-- Added the native Minecraft-styled `Mouse Tweaks Options` screen (`kit_vanilla`), `assets/mousetweaks/lang/en_us.json` (28 keys), and the client-side `/mousetweaks` command.
+- Added the clean-room, zero-allocation `TweakEngine` for upstream Mouse Tweaks `2.32` parity across `RMBTweak`, `LMBTweakWithItem`, `LMBTweakWithoutItem`, and `WheelTweak`, with guards for `count == 1` cursor exhaustion, `max_stack`, slot caps, `mayPlace`, `mayPickup`, non-finite/extreme scroll deltas, and `Escape` mid-drag. ([`1bb0f48`](https://github.com/MarrowMC/mousetweaks/commit/1bb0f4854da709edaca6a3f44bc9887bb214b15d))
+- Wired live `on_screen_mouse` (`.ScreenMouse`) to `Input.screen_mouse_event`, `Ui.menu_screen_info`, `Ui.menu_slot_meta`, collision-free component `eq_id`, `MenuWrite.menu_click`, `MenuWrite.menu_cancel_quick_craft`, and `MenuWrite.menu_request_continue` (requires Marrow `v0.3.7+` / `8dd052c4`+, `SDK_SCHEMA_HASH = 0x5FFF3E4893EE68DA`). ([#1](https://github.com/MarrowMC/mousetweaks/pull/1))
+- Added post-vanilla scroll handling (`SCREEN_MOUSE_SCROLL_POST`) so Creative item-grid scrolling and vanilla `BundleMouseActions` keep priority, plus `26.4.1` bundle-safe pickup, swap, and deposit clicks. ([#1](https://github.com/MarrowMC/mousetweaks/pull/1))
+- Added support for crafting, furnace, merchant, and workstation result slots (`Slot.Section.RESULT`), crafter preview slots, armor/offhand slots, and Creative inventory tabs, search, and the Destroy Item slot. ([#1](https://github.com/MarrowMC/mousetweaks/pull/1))
+- Added `MarrowScreen` (`Ui.slot_ex`) interoperability with frame-stepped `on_hud_2d` continuation, press-time RMB handling (no double-place on the starting slot), and `MENU_SCREEN_FLAG_DISABLE_TWEAKS` / `MENU_SCREEN_FLAG_DISABLE_WHEEL` / `SLOT_FLAG_IGNORED` opt-outs. ([#1](https://github.com/MarrowMC/mousetweaks/pull/1))
+
+### Config & UI
+
+#### Improvements
+
+- Added all eight upstream options (`RMBTweak`, `LMBTweakWithItem`, `LMBTweakWithoutItem`, `WheelTweak`, `WheelSearchOrder`, `WheelScrollDirection`, `ScrollItemScaling`, `Debug`) persisted to `config/mousetweaks.bcfg`, plus a fail-closed `MouseTweaks.cfg` properties codec and automatic reload on screen open and `ConfigReload`. ([`1bb0f48`](https://github.com/MarrowMC/mousetweaks/commit/1bb0f4854da709edaca6a3f44bc9887bb214b15d))
+- Added the native `kit_vanilla` `Mouse Tweaks Options` screen with wrapped two-line hover tooltips, HUD exclusion bounds, `assets/mousetweaks/lang/en_us.json` (28 keys), and client-side `/mousetweaks [config|options|reload|reset|status|help]`. ([`1bb0f48`](https://github.com/MarrowMC/mousetweaks/commit/1bb0f4854da709edaca6a3f44bc9887bb214b15d))
+
+**Note:** Unofficial Marrow port of [YaLTeR/MouseTweaks](https://github.com/YaLTeR/MouseTweaks) `2.32` (`BSD-3-Clause`), not made by, endorsed by, or affiliated with the upstream authors. Original mod by Ivan Molodetskikh (YaLTeR) and upstream contributors (see `THIRD_PARTY_NOTICES.md`).
+
+**Full Changelog**: https://github.com/MarrowMC/mousetweaks/commits/v0.0.1

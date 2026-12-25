@@ -1,5 +1,7 @@
 # Mouse Tweaks (Unofficial Marrow Port)
 
+![Mouse Tweaks multi-pass RMB drag in a Minecraft 26.4.1 chest](docs/cover.webp)
+
 An **unofficial Marrow port** of [YaLTeR/MouseTweaks](https://github.com/YaLTeR/MouseTweaks)
 (`2.32`, `BSD-3-Clause`), written in clean-room Blood for standalone vanilla
 Minecraft `26.4.1`.
@@ -7,40 +9,43 @@ Minecraft `26.4.1`.
 This project is not made by, endorsed by, or affiliated with Ivan Molodetskikh
 (YaLTeR), the upstream contributors, or Mojang Studios.
 
-## Status
+## Requirements
 
-**Pre-release (blocked on Marrow core SDK primitives; `v0.0.1` not yet tagged).**
-
-- **Complete and tested:** Full zero-allocation gesture state machine
-  (`engine.blood`), all 8 upstream config options and `MouseTweaks.cfg` codec
-  (`config.blood`), `config/mousetweaks.bcfg` persistence, `/mousetweaks`
-  client command, `assets/mousetweaks/lang/en_us.json`, and the native
-  Minecraft-styled `Mouse Tweaks Options` screen (`config_screen.blood`).
-- **Awaiting Marrow core (`GAP-1..GAP-6` in `PARITY.md`):** Live container
-  screen dispatch stays inactive on Marrow `0.3.6` until Marrow exposes
-  hovered-slot and per-slot metadata, exact component equality on menu and
-  carried stacks, typed screen mouse drag and post-scroll events, vanilla
-  quick-craft cancellation, synchronous `AbstractContainerScreen.slotClicked`
-  routing, and `MarrowScreen` slot interop. No hardcoded slot pixel tables or
-  uncancelled drag workarounds are used.
+- **Minecraft:** Java Edition `26.4.1` (standalone vanilla, client-side only)
+- **Marrow:** `v0.3.7+` (post-`v0.3.6` `main` `8dd052c4` or newer, providing
+  `HOOK_SCREEN_MOUSE` and container-screen introspection,
+  `SDK_SCHEMA_HASH = 0x5FFF3E4893EE68DA`). `marrow.blood` declares
+  `sdk: "^0.3.6"` while `main` still reports `0.3.6` ahead of the `v0.3.7`
+  patch release; older `v0.3.6` runtimes fail closed on `SDK_SCHEMA_HASH` and
+  `.ScreenMouse`.
 
 ## Features
 
 - **RMB Tweak:** Hold right-click and drag across slots to place 1 item per
-  pass, including revisited slots. Respects `max_stack`, `mayPlace`, component
-  equality, output slots, and bundles.
+  pass, including revisited slots. Single right-clicks stay handled by vanilla.
+  Respects `max_stack`, `mayPlace`, exact component equality, result slots,
+  `count == 1` cursor exhaustion, and bundles.
 - **LMB Tweak With Item:** Pick up a stack with left-click and drag to gather
-  matching stacks (or hold Shift to quick-move them). Leaves vanilla LMB
-  even-split dragging alone when started with a non-empty cursor.
+  matching stacks (or hold Shift to quick-move them). Keeps differently named,
+  enchanted, or component-modified items separate via `eq_id`, and leaves
+  vanilla LMB even-split dragging alone when started with a non-empty cursor.
 - **LMB Tweak Without Item:** Hold Shift and drag with left-click and an empty
-  cursor to quick-move every hovered slot.
+  cursor to quick-move every hovered slot across chests, double chests, player
+  inventory, and `MarrowScreen` mod GUIs.
 - **Wheel Tweak:** Scroll over a slot to push or pull items between inventories.
   Supports `First to Last` / `Last to First` search order, all 4 scroll
   direction modes (including `Inventory Position Aware` and its inverted form),
-  `Proportional` / `Always One` scaling, fractional scroll accumulation,
-  crafting output batches, bundles, and furnace smelting progress preservation.
-- **Options Screen:** Run `/mousetweaks` in chat to open the native options
-  screen.
+  `Proportional` / `Always One` scaling, fractional scroll accumulation with
+  sign-reversal reset, multi-pass pushes, crafting and furnace output batches,
+  furnace smelting progress preservation, and `26.4.1` bundle safety (yielding
+  to vanilla `BundleMouseActions` and Creative grid scrolling).
+- **Special & Modded Screens:** Handles crafting, furnace, merchant, anvil,
+  smithing, grindstone, stonecutter, loom, cartography, crafter preview, armor,
+  offhand, Creative inventory (tabs, search, and Destroy Item slot), and
+  `MarrowScreen` `Ui.slot_ex` menus (including `MENU_SCREEN_FLAG_DISABLE_TWEAKS`
+  and `MENU_SCREEN_FLAG_DISABLE_WHEEL` opt-outs).
+- **Options Screen:** Run `/mousetweaks` in chat to open the native
+  Minecraft-styled options screen with live-applied toggles and hover tooltips.
 
 ## Client Commands
 
@@ -72,8 +77,11 @@ Stored in `<gameDir>/config/mousetweaks.bcfg` using the exact upstream keys:
 ```sh
 marrow check . --strict-wiring
 marrow test . --sdk <marrow-sdk-dir> --db <temp-db-dir>
-marrow fuse --compile . -o mousetweaks.clot --mc 26.4.1 --sdk <marrow-sdk-dir> --db <temp-db-dir>
+marrow fuse --compile --release . -o mousetweaks.clot --mc 26.4.1 --sdk <marrow-sdk-dir> --db <temp-db-dir>
 ```
+
+See `PARITY.md` for the complete 35-row parity audit and `tests/e2e/` for the
+headless Minecraft `26.4.1` scenarios.
 
 ## License and Attribution
 
